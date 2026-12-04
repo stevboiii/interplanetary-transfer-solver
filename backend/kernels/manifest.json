@@ -1,0 +1,20 @@
+{
+  "origin": "JPL NAIF",
+  "frame": "J2000",
+  "barycentric_origin_id": 0,
+  "kernels": [
+    {
+      "file": "naif0012.tls",
+      "purpose": "UTC to ET/TDB leap-second conversion",
+      "sha256": "678E32BDB5A744117A467CD9601CD6B373F0E9BC9BBDE1371D5EEE39600A039B",
+      "source": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/"
+    },
+    {
+      "file": "de440.bsp",
+      "purpose": "Planetary and lunar ephemerides",
+      "coverage": "1550-01-01 through 2650-01-01",
+      "sha256": "A4CE9BF9B3282BECC9F4B2AC3CEBE03A2AE7599981AABD7265FD8482FFF7C4B5",
+      "source": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/"
+    }
+  ]
+}

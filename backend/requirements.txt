@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+casadi>=3.6,<4
+tudatpy>=0.9,<1; python_version >= "3.11"
+spiceypy>=6,<7
+numpy>=2,<3
+httpx>=0.28,<1
+pytest>=8,<9

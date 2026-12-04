@@ -1,0 +1,96 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+client = TestClient(app)
+
+
+def test_health_and_kernels() -> None:
+    with client:
+        response = client.get("/health")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["kernels"]["loaded"] is True
+        assert body["kernels"]["frame"] == "J2000"
+
+
+def test_time_conversion() -> None:
+    with client:
+        response = client.post(
+            "/time/convert",
+            json={"utc": "2000-01-01T12:00:00Z"},
+        )
+        assert response.status_code == 200
+        assert abs(response.json()["et_seconds"] - 64.183927) < 0.001
+
+
+def test_ephemeris_and_body_catalog() -> None:
+    with client:
+        state = client.post(
+            "/ephemeris/state",
+            json={"utc": "2024-01-01T00:00:00Z", "body": "earth"},
+        )
+        assert state.status_code == 200
+        assert state.json()["frame"] == "J2000"
+
+        catalog = client.get("/bodies")
+        assert catalog.status_code == 200
+        assert all(body["ephemeris_available"] for body in catalog.json()["bodies"])
+
+
+def test_orbit_round_trip_and_optional_arrival_phase() -> None:
+    with client:
+        resolved = client.post(
+            "/orbits/resolve",
+            json={
+                "utc": "2024-01-01T00:00:00Z",
+                "body": "earth",
+                "orbit": {
+                    "altitude_km": 1000,
+                    "eccentricity": 0.2,
+                    "inclination_deg": 28.5,
+                    "raan_deg": 35,
+                    "argument_of_periapsis_deg": 80,
+                    "true_anomaly_deg": 45,
+                },
+            },
+        )
+        assert resolved.status_code == 200
+        state = resolved.json()
+        assert state["semi_major_axis_km"] == 7378.1366
+
+        reconstructed = client.post(
+            "/orbits/reconstruct",
+            json={
+                "body": "earth",
+                "position_km": state["body_centered_position_km"],
+                "velocity_km_s": state["body_centered_velocity_km_s"],
+            },
+        )
+        assert reconstructed.status_code == 200
+        elements = reconstructed.json()["elements"]
+        assert abs(elements["semi_major_axis_km"] - 7378.1366) < 1e-6
+        assert abs(elements["eccentricity"] - 0.2) < 1e-8
+        assert abs(elements["inclination_deg"] - 28.5) < 1e-8
+        assert abs(elements["raan_deg"] - 35.0) < 1e-8
+        assert abs(elements["argument_of_periapsis_deg"] - 80.0) < 1e-8
+        assert abs(elements["true_anomaly_deg"] - 45.0) < 1e-8
+
+        target = client.post(
+            "/orbits/resolve",
+            json={
+                "utc": "2024-01-01T00:00:00Z",
+                "body": "mars",
+                "orbit": {
+                    "altitude_km": 500,
+                    "eccentricity": 0.1,
+                    "inclination_deg": 15,
+                    "raan_deg": 20,
+                    "argument_of_periapsis_deg": 25,
+                },
+            },
+        )
+        assert target.status_code == 200
+        assert target.json()["true_anomaly_deg"] == 0.0

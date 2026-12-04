@@ -1,0 +1,13 @@
+node_modules/
+.next/
+.venv/
+.pytest_cache/
+backend/.pytest_cache/
+backend/**/__pycache__/
+*.py[cod]
+*.tsbuildinfo
+next-env.d.ts
+.env*
+!.env.example
+backend/kernels/*.bsp
+backend/kernels/*.tls
