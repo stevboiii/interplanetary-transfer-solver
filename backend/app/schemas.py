@@ -1,4 +1,7 @@
-from pydantic import BaseModel, Field
+from math import hypot, isfinite
+from typing import Annotated, Literal, Union
+
+from pydantic import BaseModel, Field, model_validator
 
 
 class TimeConversionRequest(BaseModel):
@@ -50,3 +53,89 @@ class CoastPropagationRequest(BaseModel):
         "uranus",
         "neptune",
     ])
+
+
+class EngineOperatingPointRequest(BaseModel):
+    thrust_newtons: float = Field(gt=0)
+    specific_impulse_seconds: float = Field(gt=0)
+
+
+class ConstantPropulsionRequest(BaseModel):
+    kind: Literal["constant"]
+    thrust_newtons: float = Field(gt=0)
+    specific_impulse_seconds: float = Field(gt=0)
+
+
+class VariablePropulsionRequest(BaseModel):
+    kind: Literal["variable"]
+    performance_points: list[EngineOperatingPointRequest] = Field(min_length=2)
+
+
+PropulsionRequest = Annotated[
+    Union[ConstantPropulsionRequest, VariablePropulsionRequest],
+    Field(discriminator="kind"),
+]
+
+
+class EngineControlSegmentRequest(BaseModel):
+    start_seconds: float = Field(ge=0)
+    end_seconds: float = Field(gt=0)
+    thrust_direction: list[float] = Field(min_length=3, max_length=3)
+    engine_on: bool
+    operating_command: float | None = Field(default=None, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_segment(self) -> "EngineControlSegmentRequest":
+        if not isfinite(self.start_seconds) or not isfinite(self.end_seconds):
+            raise ValueError("Control segment times must be finite")
+        if self.end_seconds <= self.start_seconds:
+            raise ValueError("Control segment end must be after its start")
+        if not all(isfinite(value) for value in self.thrust_direction):
+            raise ValueError("Thrust direction values must be finite")
+        if self.engine_on and hypot(*self.thrust_direction) == 0:
+            raise ValueError("An engine-on segment requires a nonzero thrust direction")
+        if not self.engine_on and self.operating_command is not None:
+            raise ValueError("Engine-off segments cannot specify an operating command")
+        return self
+
+
+class FiniteThrustPropagationRequest(BaseModel):
+    start_utc: str
+    end_utc: str
+    position_km: list[float] = Field(min_length=3, max_length=3)
+    velocity_km_s: list[float] = Field(min_length=3, max_length=3)
+    mass_kg: float = Field(gt=0)
+    dry_mass_kg: float = Field(gt=0)
+    output_step_seconds: float = Field(gt=0, le=86400)
+    force_bodies: list[str] = Field(default_factory=lambda: [
+        "sun",
+        "mercury",
+        "venus",
+        "earth",
+        "moon",
+        "mars",
+        "jupiter",
+        "saturn",
+        "uranus",
+        "neptune",
+    ])
+    propulsion: PropulsionRequest
+    control_segments: list[EngineControlSegmentRequest] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_propulsion_controls(self) -> "FiniteThrustPropagationRequest":
+        if self.mass_kg < self.dry_mass_kg:
+            raise ValueError("Initial spacecraft mass cannot be below dry mass")
+        is_variable_engine = isinstance(self.propulsion, VariablePropulsionRequest)
+        for segment in self.control_segments:
+            if not segment.engine_on:
+                continue
+            if is_variable_engine and segment.operating_command is None:
+                raise ValueError(
+                    "Engine-on variable-performance segments require an operating command"
+                )
+            if not is_variable_engine and segment.operating_command is not None:
+                raise ValueError(
+                    "Constant-performance segments cannot specify an operating command"
+                )
+        return self

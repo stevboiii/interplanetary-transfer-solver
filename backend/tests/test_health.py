@@ -117,3 +117,126 @@ def test_coast_propagation_api() -> None:
         assert len(body["samples"]) == 3
         assert body["samples"][0]["mass_kg"] == 1000
         assert abs(body["samples"][-1]["elapsed_seconds"] - 3600) < 1e-4
+
+
+def test_finite_thrust_propagation_api() -> None:
+    with client:
+        response = client.post(
+            "/propagation/finite-thrust",
+            json={
+                "start_utc": "2024-01-01T00:00:00Z",
+                "end_utc": "2024-01-01T00:01:00Z",
+                "position_km": [-26000000, 132600000, 57500000],
+                "velocity_km_s": [-30, -5, -2],
+                "mass_kg": 1000,
+                "dry_mass_kg": 900,
+                "output_step_seconds": 60,
+                "force_bodies": ["Sun"],
+                "propulsion": {
+                    "kind": "variable",
+                    "performance_points": [
+                        {
+                            "thrust_newtons": 100,
+                            "specific_impulse_seconds": 1000,
+                        },
+                        {
+                            "thrust_newtons": 200,
+                            "specific_impulse_seconds": 2000,
+                        },
+                    ],
+                },
+                "control_segments": [
+                    {
+                        "start_seconds": 0,
+                        "end_seconds": 60,
+                        "thrust_direction": [1, 0, 0],
+                        "engine_on": True,
+                        "operating_command": 0.5,
+                    }
+                ],
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "propagated"
+        assert body["propulsion"]["kind"] == "variable"
+        assert body["propulsion"]["performance_curve_interpolation"].startswith(
+            "piecewise linear"
+        )
+        assert body["samples"][-1]["mass_kg"] < body["samples"][0]["mass_kg"]
+
+
+def test_finite_thrust_api_requires_variable_engine_command() -> None:
+    with client:
+        response = client.post(
+            "/propagation/finite-thrust",
+            json={
+                "start_utc": "2024-01-01T00:00:00Z",
+                "end_utc": "2024-01-01T00:01:00Z",
+                "position_km": [-26000000, 132600000, 57500000],
+                "velocity_km_s": [-30, -5, -2],
+                "mass_kg": 1000,
+                "dry_mass_kg": 900,
+                "output_step_seconds": 60,
+                "force_bodies": ["Sun"],
+                "propulsion": {
+                    "kind": "variable",
+                    "performance_points": [
+                        {
+                            "thrust_newtons": 100,
+                            "specific_impulse_seconds": 1000,
+                        },
+                        {
+                            "thrust_newtons": 200,
+                            "specific_impulse_seconds": 2000,
+                        },
+                    ],
+                },
+                "control_segments": [
+                    {
+                        "start_seconds": 0,
+                        "end_seconds": 60,
+                        "thrust_direction": [1, 0, 0],
+                        "engine_on": True,
+                    }
+                ],
+            },
+        )
+
+        assert response.status_code == 422
+
+
+def test_finite_thrust_propagation_api_accepts_constant_engine() -> None:
+    with client:
+        response = client.post(
+            "/propagation/finite-thrust",
+            json={
+                "start_utc": "2024-01-01T00:00:00Z",
+                "end_utc": "2024-01-01T00:01:00Z",
+                "position_km": [-26000000, 132600000, 57500000],
+                "velocity_km_s": [-30, -5, -2],
+                "mass_kg": 1000,
+                "dry_mass_kg": 900,
+                "output_step_seconds": 60,
+                "force_bodies": ["Sun"],
+                "propulsion": {
+                    "kind": "constant",
+                    "thrust_newtons": 100,
+                    "specific_impulse_seconds": 1000,
+                },
+                "control_segments": [
+                    {
+                        "start_seconds": 0,
+                        "end_seconds": 60,
+                        "thrust_direction": [1, 0, 0],
+                        "engine_on": True,
+                    }
+                ],
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["propulsion"]["kind"] == "constant"
+        assert body["samples"][-1]["mass_kg"] < body["samples"][0]["mass_kg"]

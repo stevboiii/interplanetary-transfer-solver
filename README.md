@@ -19,18 +19,34 @@ python -m pytest backend/tests
 ```
 
 The backend exposes `/health`, `/bodies`, UTC conversion, ephemeris state,
-orbit resolution/reconstruction, and ballistic coast propagation endpoints.
+orbit resolution/reconstruction, ballistic coast propagation, and finite-thrust
+propagation endpoints.
 
 The coast propagator uses a DOP853 integrator with configured point-mass
 gravity in the J2000 solar-system barycentric frame. It returns sampled
-Cartesian states and preserves spacecraft mass; thrust is not applied in
-Milestone 4.
+Cartesian states and preserves spacecraft mass.
 
 `POST /propagation/coast` accepts `start_utc`, `end_utc`, an initial
 barycentric `position_km` and `velocity_km_s`, `mass_kg`, and
 `output_step_seconds`. `force_bodies` is optional and defaults to all
 catalog bodies. The response includes the propagator settings and sampled
 states.
+
+`POST /propagation/finite-thrust` accepts the same initial barycentric state
+and epoch fields, plus `dry_mass_kg`, a propulsion model, and ordered
+`control_segments` that cover the full transfer. Constant propulsion uses
+`{"kind":"constant","thrust_newtons":...,"specific_impulse_seconds":...}`.
+Variable propulsion uses `{"kind":"variable","performance_points":[...]}`;
+the ordered thrust/Isp points map to uniformly spaced normalized commands
+from 0 to 1, with piecewise-linear interpolation for both values. Each
+engine-on segment supplies a nonzero inertial `thrust_direction` (normalized
+by the API); variable engines also require an `operating_command` from 0 to 1.
+Engine-off segments
+coast with zero thrust and mass flow. Thrust is in newtons, Isp in seconds,
+mass in kilograms, and segment times in elapsed seconds from departure.
+Propellant flow uses `dm/dt = -T / (Isp * 9.80665 m/s²)`. Integration stops at
+dry mass rather than allowing the returned trajectory to go below it; the
+response reports `status: "dry_mass_reached"` in that case.
 
 ## Local API status
 

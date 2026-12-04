@@ -12,12 +12,21 @@ from fastapi.responses import JSONResponse
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
 from app.orbits import OrbitElements, OrbitService
 from app.propagation import CartesianState, CoastPropagator
+from app.propulsion import (
+    ConstantPerformanceEngine,
+    EngineControlSegment,
+    OperatingPoint,
+    VariablePerformanceEngine,
+)
 from app.schemas import (
     CoastPropagationRequest,
+    ConstantPropulsionRequest,
+    FiniteThrustPropagationRequest,
     EphemerisStateRequest,
     OrbitReconstructionRequest,
     OrbitResolutionRequest,
     TimeConversionRequest,
+    VariablePropulsionRequest,
 )
 
 
@@ -177,6 +186,67 @@ def get_app() -> FastAPI:
                 ),
                 request.output_step_seconds,
                 tuple(request.force_bodies),
+            )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.post("/propagation/finite-thrust")
+    async def propagate_finite_thrust(
+        request: FiniteThrustPropagationRequest,
+    ) -> dict[str, object]:
+        try:
+            if isinstance(request.propulsion, ConstantPropulsionRequest):
+                propulsion = ConstantPerformanceEngine(
+                    thrust_newtons=request.propulsion.thrust_newtons,
+                    specific_impulse_seconds=(
+                        request.propulsion.specific_impulse_seconds
+                    ),
+                )
+            elif isinstance(request.propulsion, VariablePropulsionRequest):
+                propulsion = VariablePerformanceEngine(
+                    points=tuple(
+                        OperatingPoint(
+                            thrust_newtons=point.thrust_newtons,
+                            specific_impulse_seconds=(
+                                point.specific_impulse_seconds
+                            ),
+                        )
+                        for point in request.propulsion.performance_points
+                    ),
+                )
+            else:
+                raise ValueError("Unsupported propulsion model")
+            control_segments = tuple(
+                EngineControlSegment(
+                    start_seconds=segment.start_seconds,
+                    end_seconds=segment.end_seconds,
+                    thrust_direction=(
+                        segment.thrust_direction[0],
+                        segment.thrust_direction[1],
+                        segment.thrust_direction[2],
+                    ),
+                    engine_on=segment.engine_on,
+                    operating_command=segment.operating_command,
+                )
+                for segment in request.control_segments
+            )
+            return propagator.propagate(
+                request.start_utc,
+                request.end_utc,
+                CartesianState(
+                    position_km=request.position_km,
+                    velocity_km_s=request.velocity_km_s,
+                    mass_kg=request.mass_kg,
+                ),
+                request.output_step_seconds,
+                tuple(request.force_bodies),
+                propulsion=propulsion,
+                control_segments=control_segments,
+                dry_mass_kg=request.dry_mass_kg,
             )
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
