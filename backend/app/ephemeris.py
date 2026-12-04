@@ -92,12 +92,19 @@ class EphemerisService:
     def validate_epoch(self, utc: str, body_key: str) -> tuple[float, Body]:
         body = self.get_body(body_key)
         et = self.utc_to_et(utc)
-        coverage = self.coverage.get(body_key)
+        self.validate_et(et, body_key)
+        return et, body
+
+    def validate_et(self, et: float, body_key: str) -> Body:
+        body = self.get_body(body_key)
+        if not self.loaded:
+            raise RuntimeError("Ephemeris kernels are not loaded")
+        coverage = self.coverage.get(body.key)
         if coverage is None:
             raise ValueError(f"No ephemeris coverage is available for {body.name}")
         if et < coverage[0] or et > coverage[1]:
             raise ValueError(f"Epoch is outside {body.name} ephemeris coverage")
-        return et, body
+        return body
 
     def get_body(self, body_key: str) -> Body:
         try:
@@ -107,12 +114,17 @@ class EphemerisService:
 
     def state_at(self, utc: str, body_key: str) -> dict[str, object]:
         et, body = self.validate_epoch(utc, body_key)
+        state = self.state_at_et(et, body.key)
+        state["utc"] = utc
+        return state
+
+    def state_at_et(self, et: float, body_key: str) -> dict[str, object]:
+        body = self.validate_et(et, body_key)
         state, _ = spice.spkezr(
             str(body.ephemeris_id), et, FRAME, "NONE", str(ORIGIN_ID)
         )
         return {
             "body": body.key,
-            "utc": utc,
             "et_seconds": et,
             "frame": FRAME,
             "origin": ORIGIN,

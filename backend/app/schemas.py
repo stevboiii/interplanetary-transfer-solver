@@ -29,3 +29,24 @@ class OrbitReconstructionRequest(BaseModel):
     body: str
     position_km: list[float] = Field(min_length=3, max_length=3)
     velocity_km_s: list[float] = Field(min_length=3, max_length=3)
+
+
+class CoastPropagationRequest(BaseModel):
+    start_utc: str
+    end_utc: str
+    position_km: list[float] = Field(min_length=3, max_length=3)
+    velocity_km_s: list[float] = Field(min_length=3, max_length=3)
+    mass_kg: float = Field(gt=0)
+    output_step_seconds: float = Field(gt=0, le=86400)
+    force_bodies: list[str] = Field(default_factory=lambda: [
+        "sun",
+        "mercury",
+        "venus",
+        "earth",
+        "moon",
+        "mars",
+        "jupiter",
+        "saturn",
+        "uranus",
+        "neptune",
+    ])

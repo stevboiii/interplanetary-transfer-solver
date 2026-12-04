@@ -11,7 +11,9 @@ from fastapi.responses import JSONResponse
 
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
 from app.orbits import OrbitElements, OrbitService
+from app.propagation import CartesianState, CoastPropagator
 from app.schemas import (
+    CoastPropagationRequest,
     EphemerisStateRequest,
     OrbitReconstructionRequest,
     OrbitResolutionRequest,
@@ -22,6 +24,7 @@ from app.schemas import (
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 ephemeris = EphemerisService(BACKEND_ROOT / "kernels")
 orbits = OrbitService(ephemeris)
+propagator = CoastPropagator(ephemeris)
 
 
 def get_app() -> FastAPI:
@@ -158,6 +161,29 @@ def get_app() -> FastAPI:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except (ValueError, TypeError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.post("/propagation/coast")
+    async def propagate_coast(
+        request: CoastPropagationRequest,
+    ) -> dict[str, object]:
+        try:
+            return propagator.propagate(
+                request.start_utc,
+                request.end_utc,
+                CartesianState(
+                    position_km=request.position_km,
+                    velocity_km_s=request.velocity_km_s,
+                    mass_kg=request.mass_kg,
+                ),
+                request.output_step_seconds,
+                tuple(request.force_bodies),
+            )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     return app
 

@@ -94,3 +94,26 @@ def test_orbit_round_trip_and_optional_arrival_phase() -> None:
         )
         assert target.status_code == 200
         assert target.json()["true_anomaly_deg"] == 0.0
+
+
+def test_coast_propagation_api() -> None:
+    with client:
+        response = client.post(
+            "/propagation/coast",
+            json={
+                "start_utc": "2024-01-01T00:00:00Z",
+                "end_utc": "2024-01-01T01:00:00Z",
+                "position_km": [-26000000, 132600000, 57500000],
+                "velocity_km_s": [-30, -5, -2],
+                "mass_kg": 1000,
+                "output_step_seconds": 1800,
+                "force_bodies": ["Sun", "EARTH"],
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "propagated"
+        assert body["force_bodies"] == ["sun", "earth"]
+        assert len(body["samples"]) == 3
+        assert body["samples"][0]["mass_kg"] == 1000
+        assert abs(body["samples"][-1]["elapsed_seconds"] - 3600) < 1e-4

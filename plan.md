@@ -778,7 +778,7 @@ promoted into scope:
 -   Evaluate higher-resolution/adaptive porkchop grids.
 -   Evaluate true discrete engine-mode optimization.
 -   Expand body catalogue and force models.
--   Investigate kOS guidance/export.
+-   Investigate kOS (Kerbal Operating System) guidance/export.
 
 ## 13. Important Engineering Rules
 
@@ -792,7 +792,7 @@ promoted into scope:
     for a different selected date pair; it is only an initial guess for
     a new exact-date optimization.
 -   Do not assign an optimized propellant value to an uncomputed or
-    unverified point.
+        unverified point.
 -   Do not require the user to specify arrival true anomaly; optimize
     arrival phase on the target orbit.
 -   Do not mix body-centered orbital elements with barycentric Cartesian

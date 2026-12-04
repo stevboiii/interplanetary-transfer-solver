@@ -133,20 +133,11 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
-.backend-status-dot,
 .status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: #568b68;
-}
-
-.backend-status[data-state="unavailable"] .backend-status-dot {
-  background: #b85050;
-}
-
-.backend-status[data-state="loading"] .backend-status-dot {
-  background: #b28634;
 }
 
 .backend-status details {

@@ -34,7 +34,6 @@ export function BackendStatus() {
   if (status.kind === "loading") {
     return (
       <div className="backend-status" data-state="loading" role="status" aria-live="polite">
-        <span className="backend-status-dot" />
         Checking API
       </div>
     );
@@ -49,7 +48,6 @@ export function BackendStatus() {
         aria-live="polite"
         title={status.message}
       >
-        <span className="backend-status-dot" />
         API unavailable
       </div>
     );
@@ -57,7 +55,6 @@ export function BackendStatus() {
 
   return (
     <div className="backend-status" data-state="healthy">
-      <span className="backend-status-dot" />
       <details>
         <summary>API connected</summary>
         <div className="backend-details">
