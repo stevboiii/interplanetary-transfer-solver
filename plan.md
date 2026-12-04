@@ -305,6 +305,48 @@ state, or other spacecraft state variables, those dependencies shall be
 added explicitly rather than allowing the optimizer to request
 physically unavailable performance.
 
+### 5.5 Configured bodies
+
+For now, the configured bodies shall be the following:
+    The Sun (Physics always simulated, always appears in 3D display, never selectable as destination)
+    Mercury (Physics always simulated, always appears in 3D display)
+    Venus (Physics always simulated, always appears in 3D display)
+    Earth (Physics always simulated, always appears in 3D display)
+        The Moon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Mars (Physics always simulated, always appears in 3D display)
+        Phobos (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Deimos (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Vesta (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Ceres (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Pallas (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Psyche (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Jupiter (Physics always simulated, always appears in 3D display)
+        Io (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Europa (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Ganymede (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Callisto (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Saturn (Physics always simulated, always appears in 3D display)
+        Mimas (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Enceladus (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Tethys (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Dione (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Rhea (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Titan (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Iapetus (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Uranus (Physics always simulated, always appears in 3D display)
+        Miranda (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Ariel (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Umbriel (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Titania (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+        Oberon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Neptune (Physics always simulated, always appears in 3D display)
+        Triton (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Pluto (Minor body, physics only simulated, only appears in 3D display when itself or one of its moons is departure or arrival body)
+        Charon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
+    Haumea (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Makemake (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+    Eris (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+
 ## 6. Trajectory Optimization
 
 ### 6.1 Method
