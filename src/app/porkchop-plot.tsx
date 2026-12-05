@@ -50,8 +50,20 @@ function cellFill(cell: PorkchopGridCell, min: number, max: number) {
   return propellantColor(cell.propellantConsumedKg, min, max);
 }
 
+function ipoptTerminationStatus(cell: PorkchopGridCell) {
+  const terminationStatus = cell.solverDiagnostics?.termination_status;
+  if (typeof terminationStatus === "string" && terminationStatus.length > 0) {
+    return terminationStatus;
+  }
+  if (cell.optimizationStatus === "not_run") return "Not run";
+  if (cell.status === "pending") return "Pending";
+  if (cell.status === "running") return "Running";
+  return "Not reported";
+}
+
 function describeCell(cell: PorkchopGridCell) {
   const status = cell.status.toUpperCase();
+  const terminationStatus = ipoptTerminationStatus(cell);
   const result =
     cell.status === "verified" &&
     cell.propellantConsumedKg !== undefined
@@ -59,7 +71,7 @@ function describeCell(cell: PorkchopGridCell) {
       : cell.reason
         ? ` · ${cell.reason}`
         : "";
-  return `${status} · Depart ${cell.departureUtc} · Arrive ${cell.arrivalUtc}${result}`;
+  return `${status} · IPOPT: ${terminationStatus} · Depart ${cell.departureUtc} · Arrive ${cell.arrivalUtc}${result}`;
 }
 
 export function PorkchopPlot({
@@ -210,6 +222,41 @@ export function PorkchopPlot({
         <span className="porkchop-color-gradient" />
         <span>{verifiedValues.length ? `${minPropellant.toFixed(1)} kg` : "—"}</span>
       </div>
+      {cells.length > 0 && (
+        <details className="porkchop-diagnostics">
+          <summary>
+            Grid point diagnostics · {completedCount} of {cells.length} complete
+          </summary>
+          <div className="porkchop-diagnostics-table">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Point</th>
+                  <th scope="col">Departure</th>
+                  <th scope="col">Arrival</th>
+                  <th scope="col">Result</th>
+                  <th scope="col">IPOPT termination</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cells.map((cell) => (
+                  <tr key={cell.flatIndex}>
+                    <th scope="row">
+                      D{cell.departureIndex + 1} · A{cell.arrivalIndex + 1}
+                    </th>
+                    <td>{cell.departureUtc}</td>
+                    <td>{cell.arrivalUtc}</td>
+                    <td>{cell.status}</td>
+                    <td className="porkchop-termination-status">
+                      {ipoptTerminationStatus(cell)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
     </div>
   );
 }

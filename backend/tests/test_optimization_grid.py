@@ -175,6 +175,27 @@ def test_unverified_grid_results_do_not_expose_propellant() -> None:
     assert "optimization_result" not in point
 
 
+def test_failed_grid_point_preserves_ipopt_termination_status() -> None:
+    optimizer = FakeOptimizer()
+    optimizer.result = {
+        "status": "failed",
+        "optimization_status": "failed",
+        "solver": {
+            "name": "IPOPT",
+            "termination_status": "Search_Direction_Becomes_Too_Small",
+            "converged": False,
+            "iterations": 250,
+        },
+    }
+    service = PorkchopGridService(optimizer, FakeVerifier())
+
+    batch = service.run_batch(build_grid_request(batch_offset=1, batch_size=1))
+
+    assert batch["points"][0]["solver_diagnostics"]["termination_status"] == (
+        "Search_Direction_Becomes_Too_Small"
+    )
+
+
 def test_grid_request_requires_increasing_windows() -> None:
     data = build_grid_request().model_dump()
     data["arrival_window_end"] = date(2031, 1, 1)

@@ -515,6 +515,52 @@ details[open] .summary-chevron {
   outline: none;
 }
 
+.porkchop-diagnostics {
+  grid-column: 1 / -1;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  color: var(--secondary);
+  font-size: 10px;
+}
+
+.porkchop-diagnostics summary {
+  padding: 9px 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.porkchop-diagnostics-table {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+}
+
+.porkchop-diagnostics table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 9px;
+}
+
+.porkchop-diagnostics th,
+.porkchop-diagnostics td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.porkchop-diagnostics thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f7f8fa;
+}
+
+.porkchop-termination-status {
+  color: var(--ink);
+  font-family: var(--mono);
+}
+
 .porkchop-axis-tick line {
   stroke: #8d949c;
   stroke-width: 0.8;
