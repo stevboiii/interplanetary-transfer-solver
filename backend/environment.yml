@@ -1,0 +1,13 @@
+name: transfer-optimizer
+
+channels:
+  - tudat-team
+  - conda-forge
+
+dependencies:
+  - python=3.12
+  - tudatpy
+  - fastapi
+  - uvicorn
+  - numpy
+  - scipy
