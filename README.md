@@ -186,6 +186,13 @@ The backend Docker image creates its Conda environment from
 CasADi and SpiceyPy, must be listed there. After changing this file, trigger a
 Railway image rebuild and redeploy.
 
+The Docker build downloads and checksum-verifies the required SPICE kernels
+from JPL NAIF using `backend/scripts/download_kernels.py`; the large kernel
+files are intentionally excluded from Git. The container listens on Railway's
+injected `PORT` (falling back to 8000 for local runs). Use the Railway public
+URL as `https://<your-service>.up.railway.app` without appending `:8000`:
+Railway routes the public HTTPS port to the container's listening port.
+
 TudatPy is distributed through the `tudat-team` Conda channel rather than
 the configured PyPI index. Create an environment for independent
 TudatPy-based propagation comparisons and the verification endpoint with:
