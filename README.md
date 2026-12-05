@@ -186,7 +186,8 @@ unset; local development still defaults to `http://localhost:8000`. Set
 the public Railway URL.
 
 The backend Docker image creates its Conda environment from
-`backend/environment.yml`, pinned to Python 3.12 and TudatPy 1.1.0. Runtime
+`backend/environment.yml`, pinned to Python 3.12, TudatPy 1.1.0, and Astropy
+8.0.3. Runtime
 modules imported by the API, including CasADi and SpiceyPy, must be listed
 there. The image build downloads and checksum-verifies TudatPy's required
 quadrature, station-location, and Earth-orientation resources before importing
