@@ -1,0 +1,948 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import degrees, isfinite
+from typing import Any
+
+import casadi as ca
+import numpy as np
+
+from app.ephemeris import Body, EphemerisService
+from app.orbits import OrbitElements, OrbitService, perifocal_transform
+from app.propulsion import (
+    ConstantPerformanceEngine,
+    OperatingPoint,
+    PropulsionModel,
+    STANDARD_GRAVITY_M_S2,
+    VariablePerformanceEngine,
+)
+from app.schemas import (
+    ConstantPropulsionRequest,
+    TransferOptimizationRequest,
+    VariablePropulsionRequest,
+)
+
+
+COLLOCATION_DEGREE = 3
+PATH_CHECK_FRACTIONS = (0.25, 0.5, 0.75)
+FEASIBILITY_TOLERANCE = 1e-7
+
+
+@dataclass(frozen=True)
+class PreparedTransfer:
+    start_et: float
+    end_et: float
+    departure_state: np.ndarray
+    departure_body: Body
+    arrival_body: Body
+    arrival_body_position_km: np.ndarray
+    arrival_body_velocity_km_s: np.ndarray
+    force_bodies: tuple[Body, ...]
+    target_orbit: OrbitElements
+    propulsion: PropulsionModel
+
+
+class TransferOptimizer:
+    def __init__(
+        self,
+        ephemeris: EphemerisService,
+        orbit_service: OrbitService,
+    ) -> None:
+        self.ephemeris = ephemeris
+        self.orbit_service = orbit_service
+
+    def optimize(self, request: TransferOptimizationRequest) -> dict[str, Any]:
+        transfer = self._prepare_transfer(request)
+        attempts: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
+
+        for guess_index in range(request.initial_guess_count):
+            candidate, attempt = self._solve_attempt(
+                request,
+                transfer,
+                guess_index,
+            )
+            attempts.append(attempt)
+            if candidate is not None and candidate["feasible"]:
+                candidates.append(candidate)
+
+        if candidates:
+            best = max(candidates, key=lambda candidate: candidate["final_mass_kg"])
+            status = "optimized"
+            optimization_status = "converged"
+        else:
+            best = None
+            had_converged_attempt = any(
+                attempt["solver_converged"] for attempt in attempts
+            )
+            status = "infeasible" if had_converged_attempt else "failed"
+            optimization_status = status
+
+        solver_attempt = (
+            best["attempt"]
+            if best is not None
+            else attempts[-1]
+        )
+        return {
+            "status": status,
+            "optimization_status": optimization_status,
+            "verification_status": "not_performed",
+            "departure_utc": request.departure_utc,
+            "arrival_utc": request.arrival_utc,
+            "departure_body": transfer.departure_body.key,
+            "arrival_body": transfer.arrival_body.key,
+            "frame": "J2000",
+            "origin": "SOLAR SYSTEM BARYCENTER",
+            "force_bodies": [body.key for body in transfer.force_bodies],
+            "optimizer": {
+                "method": "direct collocation",
+                "scheme": "Radau",
+                "degree": COLLOCATION_DEGREE,
+                "mesh_elements": request.mesh_elements,
+                "engine_control_model": "continuous_duty_cycle_relaxation",
+                "path_constraint_samples_per_element": (
+                    COLLOCATION_DEGREE + len(PATH_CHECK_FRACTIONS)
+                ),
+            },
+            "solver": {
+                "name": "IPOPT",
+                "termination_status": solver_attempt["termination_status"],
+                "converged": solver_attempt["solver_converged"],
+                "iterations": solver_attempt["iterations"],
+            },
+            "feasibility": {
+                "passed": best is not None,
+                "maximum_constraint_violation": (
+                    best["maximum_constraint_violation"] if best else None
+                ),
+                "terminal_position_residual_km": (
+                    best["attempt"]["terminal_position_residual_km"]
+                    if best
+                    else None
+                ),
+                "terminal_velocity_residual_km_s": (
+                    best["attempt"]["terminal_velocity_residual_km_s"]
+                    if best
+                    else None
+                ),
+                "minimum_mass_kg": (
+                    best["attempt"]["minimum_mass_kg"] if best else None
+                ),
+                "minimum_distance_margin_km": (
+                    best["attempt"]["minimum_distance_margin_km"]
+                    if best
+                    else None
+                ),
+                "tolerance": FEASIBILITY_TOLERANCE,
+            },
+            "initial_guess_attempts": attempts,
+            "metrics": (
+                {
+                    "initial_mass_kg": request.initial_mass_kg,
+                    "dry_mass_kg": request.dry_mass_kg,
+                    "final_mass_kg": best["final_mass_kg"],
+                    "propellant_consumed_kg": (
+                        request.initial_mass_kg - best["final_mass_kg"]
+                    ),
+                }
+                if best
+                else None
+            ),
+            "arrival_phase": (
+                {
+                    "true_anomaly_deg": best["arrival_true_anomaly_deg"],
+                    "definition": (
+                        "Osculating target-orbit true anomaly at the arrival epoch"
+                    ),
+                }
+                if best
+                else None
+            ),
+            "minimum_distance": (
+                best["minimum_distance"] if best else None
+            ),
+            "propulsion": {
+                "kind": transfer.propulsion.kind,
+                "standard_gravity_m_s2": STANDARD_GRAVITY_M_S2,
+                "variable_performance_interpolation": (
+                    "piecewise linear over uniformly spaced normalized commands"
+                    if transfer.propulsion.kind == "variable"
+                    else None
+                ),
+            },
+            "trajectory": best["trajectory"] if best else None,
+        }
+
+    def _prepare_transfer(
+        self,
+        request: TransferOptimizationRequest,
+    ) -> PreparedTransfer:
+        start_et = self.ephemeris.utc_to_et(request.departure_utc)
+        end_et = self.ephemeris.utc_to_et(request.arrival_utc)
+        if not isfinite(start_et) or not isfinite(end_et) or end_et <= start_et:
+            raise ValueError("Arrival epoch must be after departure epoch")
+
+        departure_body = self.ephemeris.get_body(request.departure_body)
+        arrival_body = self.ephemeris.get_body(request.arrival_body)
+        configured_bodies = [
+            self.ephemeris.get_body(body_key) for body_key in request.force_bodies
+        ]
+        force_bodies = tuple(
+            {
+                body.key: body
+                for body in (
+                    *configured_bodies,
+                    departure_body,
+                    arrival_body,
+                )
+            }.values()
+        )
+        for body in force_bodies:
+            self.ephemeris.validate_et(start_et, body.key)
+            self.ephemeris.validate_et(end_et, body.key)
+
+        departure_orbit = OrbitElements(
+            altitude_km=request.departure_orbit.altitude_km,
+            eccentricity=request.departure_orbit.eccentricity,
+            inclination_deg=request.departure_orbit.inclination_deg,
+            raan_deg=request.departure_orbit.raan_deg,
+            argument_of_periapsis_deg=(
+                request.departure_orbit.argument_of_periapsis_deg
+            ),
+            true_anomaly_deg=request.departure_orbit.true_anomaly_deg,
+        )
+        departure_result = self.orbit_service.resolve(
+            request.departure_utc,
+            departure_body.key,
+            departure_orbit,
+        )
+        departure_state = np.asarray(
+            [
+                *departure_result["barycentric_position_km"],
+                *departure_result["barycentric_velocity_km_s"],
+                request.initial_mass_kg,
+            ],
+            dtype=float,
+        )
+        arrival_body_state = self.ephemeris.state_at_et(end_et, arrival_body.key)
+
+        if isinstance(request.propulsion, ConstantPropulsionRequest):
+            propulsion: PropulsionModel = ConstantPerformanceEngine(
+                thrust_newtons=request.propulsion.thrust_newtons,
+                specific_impulse_seconds=(
+                    request.propulsion.specific_impulse_seconds
+                ),
+            )
+        elif isinstance(request.propulsion, VariablePropulsionRequest):
+            propulsion = VariablePerformanceEngine(
+                points=tuple(
+                    OperatingPoint(
+                        thrust_newtons=point.thrust_newtons,
+                        specific_impulse_seconds=(
+                            point.specific_impulse_seconds
+                        ),
+                    )
+                    for point in request.propulsion.performance_points
+                )
+            )
+        else:
+            raise ValueError("Unsupported propulsion model")
+
+        target_orbit = OrbitElements(
+            altitude_km=request.target_orbit.altitude_km,
+            eccentricity=request.target_orbit.eccentricity,
+            inclination_deg=request.target_orbit.inclination_deg,
+            raan_deg=request.target_orbit.raan_deg,
+            argument_of_periapsis_deg=(
+                request.target_orbit.argument_of_periapsis_deg
+            ),
+        )
+        return PreparedTransfer(
+            start_et=start_et,
+            end_et=end_et,
+            departure_state=departure_state,
+            departure_body=departure_body,
+            arrival_body=arrival_body,
+            arrival_body_position_km=np.asarray(
+                arrival_body_state["position_km"], dtype=float
+            ),
+            arrival_body_velocity_km_s=np.asarray(
+                arrival_body_state["velocity_km_s"], dtype=float
+            ),
+            force_bodies=force_bodies,
+            target_orbit=target_orbit,
+            propulsion=propulsion,
+        )
+
+    def _solve_attempt(
+        self,
+        request: TransferOptimizationRequest,
+        transfer: PreparedTransfer,
+        guess_index: int,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        duration = transfer.end_et - transfer.start_et
+        element_count = request.mesh_elements
+        degree = COLLOCATION_DEGREE
+        roots = [0.0, *ca.collocation_points(degree, "radau")]
+        coefficients, continuity = self._collocation_coefficients(roots)
+
+        target_semimajor_axis = (
+            self.ephemeris.get_body(transfer.arrival_body.key).reference_radius_km
+            + transfer.target_orbit.altitude_km
+        )
+        position_scale = max(
+            float(np.linalg.norm(transfer.departure_state[:3])),
+            float(np.linalg.norm(transfer.arrival_body_position_km)),
+            target_semimajor_axis,
+            1.0,
+        )
+        velocity_scale = max(
+            float(np.linalg.norm(transfer.departure_state[3:6])),
+            float(np.linalg.norm(transfer.arrival_body_velocity_km_s)),
+            1.0,
+        )
+        mass_scale = request.initial_mass_kg
+        scales = np.array(
+            [position_scale] * 3 + [velocity_scale] * 3 + [mass_scale],
+            dtype=float,
+        )
+        start_scaled = transfer.departure_state / scales
+        step = 1.0 / element_count
+        ephemeris_cache: dict[float, dict[str, np.ndarray]] = {}
+
+        def body_positions_at(normalized_time: float) -> dict[str, np.ndarray]:
+            time_key = round(float(normalized_time), 14)
+            cached = ephemeris_cache.get(time_key)
+            if cached is not None:
+                return cached
+            epoch = transfer.start_et + duration * time_key
+            positions = {
+                body.key: np.asarray(
+                    self.ephemeris.state_at_et(epoch, body.key)["position_km"],
+                    dtype=float,
+                )
+                for body in transfer.force_bodies
+            }
+            ephemeris_cache[time_key] = positions
+            return positions
+
+        def target_state(phase: Any) -> Any:
+            eccentricity = transfer.target_orbit.eccentricity
+            semilatus_rectum = target_semimajor_axis * (1 - eccentricity**2)
+            radius = semilatus_rectum / (1 + eccentricity * ca.cos(phase))
+            position_perifocal = ca.vertcat(
+                radius * ca.cos(phase),
+                radius * ca.sin(phase),
+                0,
+            )
+            velocity_scale_local = np.sqrt(
+                transfer.arrival_body.gravitational_parameter_km3_s2
+                / semilatus_rectum
+            )
+            velocity_perifocal = velocity_scale_local * ca.vertcat(
+                -ca.sin(phase),
+                eccentricity + ca.cos(phase),
+                0,
+            )
+            rotation = ca.DM(
+                perifocal_transform(
+                    transfer.target_orbit.inclination_deg,
+                    transfer.target_orbit.raan_deg,
+                    transfer.target_orbit.argument_of_periapsis_deg,
+                )
+            )
+            position = (
+                ca.DM(transfer.arrival_body_position_km)
+                + rotation @ position_perifocal
+            )
+            velocity = (
+                ca.DM(transfer.arrival_body_velocity_km_s)
+                + rotation @ velocity_perifocal
+            )
+            return ca.vertcat(position, velocity) / ca.DM(scales[:6])
+
+        phase_seeds = (0.0, np.pi, np.pi / 2)
+        phase_seed = phase_seeds[guess_index % len(phase_seeds)]
+        target_seed = self._target_state_numeric(
+            transfer,
+            target_semimajor_axis,
+            phase_seed,
+        )
+        end_scaled = np.concatenate(
+            (target_seed / scales[:6], [request.initial_mass_kg / mass_scale])
+        )
+
+        opti = ca.Opti()
+        states = [opti.variable(7) for _ in range(element_count + 1)]
+        collocation_states = [
+            [opti.variable(7) for _ in range(degree)]
+            for _ in range(element_count)
+        ]
+        directions = [opti.variable(3) for _ in range(element_count)]
+        activities = [opti.variable() for _ in range(element_count)]
+        commands = (
+            [opti.variable() for _ in range(element_count)]
+            if transfer.propulsion.kind == "variable"
+            else []
+        )
+        thrust_curve = None
+        isp_curve = None
+        if isinstance(transfer.propulsion, VariablePerformanceEngine):
+            performance_points = transfer.propulsion.points
+            command_grid = np.linspace(
+                0.0,
+                1.0,
+                len(performance_points),
+            ).tolist()
+            function_id = id(opti)
+            thrust_curve = ca.interpolant(
+                f"thrust_curve_{function_id}",
+                "linear",
+                [command_grid],
+                [point.thrust_newtons for point in performance_points],
+            )
+            isp_curve = ca.interpolant(
+                f"isp_curve_{function_id}",
+                "linear",
+                [command_grid],
+                [point.specific_impulse_seconds for point in performance_points],
+            )
+        arrival_phase = opti.variable()
+        equalities: list[Any] = []
+        inequalities: list[Any] = []
+        path_checks: list[
+            tuple[Any, float, dict[str, np.ndarray]]
+        ] = []
+
+        equalities.append(states[0] - ca.DM(start_scaled))
+        equalities.append(states[-1][:6] - target_state(arrival_phase))
+        inequalities.extend((arrival_phase, 2 * np.pi - arrival_phase))
+
+        for element in range(element_count):
+            control_direction = directions[element]
+            activity = activities[element]
+            equalities.append(ca.dot(control_direction, control_direction) - 1)
+            inequalities.extend((activity, 1 - activity))
+            if commands:
+                inequalities.extend((commands[element], 1 - commands[element]))
+
+        def polynomial_state(element: int, tau: float) -> Any:
+            basis = self._lagrange_values(roots, tau)
+            node_states = [states[element], *collocation_states[element]]
+            return sum(
+                (basis[index] * node_states[index] for index in range(degree + 1)),
+                ca.MX.zeros(7, 1),
+            )
+
+        def add_state_path_constraints(
+            state: Any,
+            normalized_time: float,
+        ) -> None:
+            inequalities.extend(
+                (
+                    state[6] - request.dry_mass_kg / mass_scale,
+                    1 - state[6],
+                )
+            )
+            body_positions = body_positions_at(normalized_time)
+            path_checks.append((state, normalized_time, body_positions))
+            for body in transfer.force_bodies:
+                safety_factor = (
+                    request.sun_min_distance_factor
+                    if body.key == "sun"
+                    else request.body_min_distance_factor
+                )
+                safe_distance = safety_factor * body.reference_radius_km
+                relative_scaled = (
+                    state[:3] - ca.DM(body_positions[body.key] / position_scale)
+                )
+                distance_scaled = ca.sqrt(
+                    ca.dot(relative_scaled, relative_scaled) + 1e-16
+                )
+                inequalities.append(
+                    distance_scaled * position_scale / safe_distance - 1
+                )
+
+        for node_index, state in enumerate(states):
+            add_state_path_constraints(state, node_index / element_count)
+
+        for element in range(element_count):
+            node_states = [states[element], *collocation_states[element]]
+            for collocation_index in range(1, degree + 1):
+                normalized_time = (
+                    element + roots[collocation_index]
+                ) / element_count
+                collocation_state = collocation_states[element][
+                    collocation_index - 1
+                ]
+                add_state_path_constraints(collocation_state, normalized_time)
+                polynomial_derivative = sum(
+                    (
+                        coefficients[node_index, collocation_index]
+                        * node_states[node_index]
+                        for node_index in range(degree + 1)
+                    ),
+                    ca.MX.zeros(7, 1),
+                )
+                dynamics = self._dynamics(
+                    collocation_state,
+                    directions[element],
+                    activities[element],
+                    commands[element] if commands else None,
+                    transfer,
+                    body_positions_at(normalized_time),
+                    duration,
+                    scales,
+                    thrust_curve,
+                    isp_curve,
+                )
+                equalities.append(step * dynamics - polynomial_derivative)
+
+            next_state = sum(
+                (
+                    continuity[node_index] * node_states[node_index]
+                    for node_index in range(degree + 1)
+                ),
+                ca.MX.zeros(7, 1),
+            )
+            equalities.append(states[element + 1] - next_state)
+
+            for fraction in PATH_CHECK_FRACTIONS:
+                add_state_path_constraints(
+                    polynomial_state(element, fraction),
+                    (element + fraction) / element_count,
+                )
+
+        opti.subject_to(ca.vertcat(*equalities) == 0)
+        opti.subject_to(ca.vertcat(*inequalities) >= 0)
+        opti.minimize(-states[-1][6])
+
+        direction_seed = transfer.departure_state[3:6].copy()
+        if guess_index % 2:
+            direction_seed *= -1
+        direction_norm = float(np.linalg.norm(direction_seed))
+        if direction_norm == 0:
+            direction_seed = np.array((1.0, 0.0, 0.0))
+        else:
+            direction_seed /= direction_norm
+        activity_seed = (0.02, 0.15, 0.4)[guess_index % 3]
+        opti.set_initial(arrival_phase, phase_seed)
+        for node_index, state in enumerate(states):
+            fraction = node_index / element_count
+            opti.set_initial(
+                state,
+                (1 - fraction) * start_scaled + fraction * end_scaled,
+            )
+        for element in range(element_count):
+            for collocation_index, state in enumerate(
+                collocation_states[element],
+                start=1,
+            ):
+                fraction = (element + roots[collocation_index]) / element_count
+                opti.set_initial(
+                    state,
+                    (1 - fraction) * start_scaled + fraction * end_scaled,
+                )
+            opti.set_initial(directions[element], direction_seed)
+            opti.set_initial(activities[element], activity_seed)
+            if commands:
+                opti.set_initial(commands[element], 0.5)
+
+        solver_options = {
+            "print_time": False,
+            "ipopt.print_level": 0,
+            "ipopt.max_iter": request.max_iterations,
+            "ipopt.tol": 1e-9,
+            "ipopt.constr_viol_tol": FEASIBILITY_TOLERANCE,
+            "ipopt.acceptable_tol": 1e-7,
+        }
+        opti.solver("ipopt", solver_options)
+        try:
+            solution = opti.solve()
+        except RuntimeError as exc:
+            stats = opti.stats()
+            return None, {
+                "initial_guess_index": guess_index,
+                "solver_converged": False,
+                "termination_status": str(
+                    stats.get("return_status", "solver_exception")
+                ),
+                "iterations": int(stats.get("iter_count", 0)),
+                "error": str(exc),
+                "feasible": False,
+                "maximum_constraint_violation": None,
+            }
+
+        stats = solution.stats()
+        equality_values = self._evaluated_values(solution, equalities)
+        inequality_values = self._evaluated_values(solution, inequalities)
+        maximum_equality_residual = (
+            float(np.max(np.abs(equality_values))) if equality_values.size else 0.0
+        )
+        minimum_inequality_margin = (
+            float(np.min(inequality_values)) if inequality_values.size else 0.0
+        )
+        maximum_violation = max(
+            maximum_equality_residual,
+            max(0.0, -minimum_inequality_margin),
+        )
+        solver_converged = bool(stats.get("success", False))
+        arrival_true_anomaly = float(solution.value(arrival_phase))
+        target_state_value = np.asarray(
+            solution.value(target_state(arrival_phase)),
+            dtype=float,
+        ).reshape(6)
+        terminal_state_value = (
+            np.asarray(solution.value(states[-1]), dtype=float).reshape(7)
+            * scales
+        )
+        terminal_position_residual = float(
+            np.linalg.norm(
+                terminal_state_value[:3] - target_state_value[:3] * scales[:3]
+            )
+        )
+        terminal_velocity_residual = float(
+            np.linalg.norm(
+                terminal_state_value[3:6]
+                - target_state_value[3:6] * scales[3:6]
+            )
+        )
+        minimum_mass = min(
+            float(solution.value(state)[6]) * mass_scale
+            for state, _, _ in path_checks
+        )
+        distance_report = self._minimum_distance_report(
+            solution,
+            path_checks,
+            transfer.force_bodies,
+            position_scale,
+            request,
+        )
+        minimum_distance_margin = min(
+            distance_report["by_body_km"][body_key] - safe_distance
+            for body_key, safe_distance in (
+                distance_report["required_minimum_distance_km"].items()
+            )
+        )
+        final_mass = float(terminal_state_value[6])
+        feasible = (
+            solver_converged
+            and maximum_violation <= FEASIBILITY_TOLERANCE
+            and terminal_position_residual <= 0.01
+            and terminal_velocity_residual <= 1e-5
+            and minimum_mass >= request.dry_mass_kg
+            and minimum_distance_margin >= -1e-3
+        )
+        attempt = {
+            "initial_guess_index": guess_index,
+            "solver_converged": solver_converged,
+            "termination_status": str(stats.get("return_status", "unknown")),
+            "iterations": int(stats.get("iter_count", 0)),
+            "feasible": feasible,
+            "maximum_constraint_violation": maximum_violation,
+            "terminal_position_residual_km": terminal_position_residual,
+            "terminal_velocity_residual_km_s": terminal_velocity_residual,
+            "minimum_mass_kg": minimum_mass,
+            "minimum_distance_margin_km": minimum_distance_margin,
+        }
+        if not feasible:
+            return None, attempt
+
+        trajectory = self._build_trajectory(
+            solution,
+            transfer,
+            states,
+            collocation_states,
+            directions,
+            activities,
+            commands,
+            roots,
+            position_scale,
+            velocity_scale,
+            mass_scale,
+            duration,
+            element_count,
+        )
+        candidate = {
+            "attempt": attempt,
+            "feasible": feasible,
+            "final_mass_kg": final_mass,
+            "arrival_true_anomaly_deg": degrees(arrival_true_anomaly) % 360,
+            "maximum_constraint_violation": maximum_violation,
+            "minimum_distance": distance_report,
+            "trajectory": trajectory,
+        }
+        return candidate, attempt
+
+    def _dynamics(
+        self,
+        state: Any,
+        direction: Any,
+        activity: Any,
+        command: Any,
+        transfer: PreparedTransfer,
+        body_positions: dict[str, np.ndarray],
+        duration: float,
+        scales: np.ndarray,
+        thrust_curve: Any,
+        isp_curve: Any,
+    ) -> Any:
+        position_scale = scales[0]
+        velocity_scale = scales[3]
+        mass_scale = scales[6]
+        position = position_scale * state[:3]
+        acceleration = ca.MX.zeros(3, 1)
+        for body in transfer.force_bodies:
+            relative = position - ca.DM(body_positions[body.key])
+            distance_squared = ca.dot(relative, relative) + 1e-12
+            acceleration -= (
+                body.gravitational_parameter_km3_s2
+                * relative
+                / (distance_squared * ca.sqrt(distance_squared))
+            )
+
+        if isinstance(transfer.propulsion, ConstantPerformanceEngine):
+            thrust = transfer.propulsion.thrust_newtons
+            specific_impulse = transfer.propulsion.specific_impulse_seconds
+        else:
+            if command is None or thrust_curve is None or isp_curve is None:
+                raise ValueError("Variable engine dynamics require an operating command")
+            thrust = thrust_curve(command)
+            specific_impulse = isp_curve(command)
+        acceleration += (
+            activity
+            * thrust
+            / (mass_scale * state[6] * 1000.0)
+            * direction
+        )
+        mass_flow = -activity * thrust / (
+            specific_impulse * STANDARD_GRAVITY_M_S2
+        )
+        return ca.vertcat(
+            duration * velocity_scale / position_scale * state[3:6],
+            duration / velocity_scale * acceleration,
+            duration / mass_scale * mass_flow,
+        )
+
+    def _build_trajectory(
+        self,
+        solution: Any,
+        transfer: PreparedTransfer,
+        states: list[Any],
+        collocation_states: list[list[Any]],
+        directions: list[Any],
+        activities: list[Any],
+        commands: list[Any],
+        roots: list[float],
+        position_scale: float,
+        velocity_scale: float,
+        mass_scale: float,
+        duration: float,
+        element_count: int,
+    ) -> list[dict[str, Any]]:
+        samples: list[dict[str, Any]] = []
+        for element in range(element_count):
+            node_values = [
+                np.asarray(solution.value(states[element]), dtype=float).reshape(7),
+                *[
+                    np.asarray(solution.value(state), dtype=float).reshape(7)
+                    for state in collocation_states[element]
+                ],
+            ]
+            direction = np.asarray(
+                solution.value(directions[element]), dtype=float
+            ).reshape(3)
+            direction /= np.linalg.norm(direction)
+            activity = float(
+                np.clip(solution.value(activities[element]), 0.0, 1.0)
+            )
+            command = (
+                float(np.clip(solution.value(commands[element]), 0.0, 1.0))
+                if commands
+                else None
+            )
+            performance = transfer.propulsion.operating_point(command)
+            for fraction in (0.0, *PATH_CHECK_FRACTIONS):
+                basis = self._lagrange_values(roots, fraction)
+                state_value = sum(
+                    (
+                        basis[index] * node_values[index]
+                        for index in range(len(node_values))
+                    ),
+                    np.zeros(7),
+                )
+                elapsed = duration * (element + fraction) / element_count
+                samples.append(
+                    {
+                        "elapsed_seconds": elapsed,
+                        "et_seconds": transfer.start_et + elapsed,
+                        "position_km": (
+                            state_value[:3] * position_scale
+                        ).tolist(),
+                        "velocity_km_s": (
+                            state_value[3:6] * velocity_scale
+                        ).tolist(),
+                        "mass_kg": float(state_value[6] * mass_scale),
+                        "thrust_newtons": activity * performance.thrust_newtons,
+                        "specific_impulse_seconds": (
+                            performance.specific_impulse_seconds
+                            if activity > 1e-8
+                            else 0.0
+                        ),
+                        "thrust_direction": direction.tolist(),
+                        "engine_activity_fraction": activity,
+                        "operating_command": command,
+                    }
+                )
+
+        final_state = np.asarray(
+            solution.value(states[-1]), dtype=float
+        ).reshape(7)
+        final_element = element_count - 1
+        final_direction = np.asarray(
+            solution.value(directions[final_element]), dtype=float
+        ).reshape(3)
+        final_direction /= np.linalg.norm(final_direction)
+        final_activity = float(
+            np.clip(solution.value(activities[final_element]), 0.0, 1.0)
+        )
+        final_command = (
+            float(np.clip(solution.value(commands[final_element]), 0.0, 1.0))
+            if commands
+            else None
+        )
+        final_performance = transfer.propulsion.operating_point(final_command)
+        samples.append(
+            {
+                "elapsed_seconds": duration,
+                "et_seconds": transfer.end_et,
+                "position_km": (final_state[:3] * position_scale).tolist(),
+                "velocity_km_s": (final_state[3:6] * velocity_scale).tolist(),
+                "mass_kg": float(final_state[6] * mass_scale),
+                "thrust_newtons": (
+                    final_activity * final_performance.thrust_newtons
+                ),
+                "specific_impulse_seconds": (
+                    final_performance.specific_impulse_seconds
+                    if final_activity > 1e-8
+                    else 0.0
+                ),
+                "thrust_direction": final_direction.tolist(),
+                "engine_activity_fraction": final_activity,
+                "operating_command": final_command,
+            }
+        )
+        return samples
+
+    def _minimum_distance_report(
+        self,
+        solution: Any,
+        path_checks: list[tuple[Any, float, dict[str, np.ndarray]]],
+        force_bodies: tuple[Body, ...],
+        position_scale: float,
+        request: TransferOptimizationRequest,
+    ) -> dict[str, Any]:
+        minimum_by_body = {body.key: float("inf") for body in force_bodies}
+        for state, _, body_positions in path_checks:
+            position = (
+                np.asarray(solution.value(state), dtype=float).reshape(7)[:3]
+                * position_scale
+            )
+            for body in force_bodies:
+                distance = float(
+                    np.linalg.norm(position - body_positions[body.key])
+                )
+                minimum_by_body[body.key] = min(
+                    minimum_by_body[body.key],
+                    distance,
+                )
+        limits = {
+            body.key: (
+                request.sun_min_distance_factor
+                if body.key == "sun"
+                else request.body_min_distance_factor
+            )
+            * body.reference_radius_km
+            for body in force_bodies
+        }
+        limiting_body = min(minimum_by_body, key=minimum_by_body.get)
+        return {
+            "minimum_distance_km": minimum_by_body[limiting_body],
+            "limiting_body": limiting_body,
+            "by_body_km": minimum_by_body,
+            "required_minimum_distance_km": limits,
+        }
+
+    @staticmethod
+    def _target_state_numeric(
+        transfer: PreparedTransfer,
+        semimajor_axis: float,
+        phase: float,
+    ) -> np.ndarray:
+        eccentricity = transfer.target_orbit.eccentricity
+        semilatus_rectum = semimajor_axis * (1 - eccentricity**2)
+        radius = semilatus_rectum / (1 + eccentricity * np.cos(phase))
+        perifocal_position = radius * np.array(
+            (np.cos(phase), np.sin(phase), 0.0)
+        )
+        perifocal_velocity = np.sqrt(
+            transfer.arrival_body.gravitational_parameter_km3_s2
+            / semilatus_rectum
+        ) * np.array(
+            (-np.sin(phase), eccentricity + np.cos(phase), 0.0)
+        )
+        rotation = perifocal_transform(
+            transfer.target_orbit.inclination_deg,
+            transfer.target_orbit.raan_deg,
+            transfer.target_orbit.argument_of_periapsis_deg,
+        )
+        return np.concatenate(
+            (
+                transfer.arrival_body_position_km
+                + rotation @ perifocal_position,
+                transfer.arrival_body_velocity_km_s
+                + rotation @ perifocal_velocity,
+            )
+        )
+
+    @staticmethod
+    def _evaluated_values(solution: Any, expressions: list[Any]) -> np.ndarray:
+        if not expressions:
+            return np.array([], dtype=float)
+        return np.concatenate(
+            [
+                np.asarray(solution.value(expression), dtype=float).reshape(-1)
+                for expression in expressions
+            ]
+        )
+
+    @staticmethod
+    def _lagrange_values(roots: list[float], point: float) -> list[float]:
+        values: list[float] = []
+        for basis_index, basis_root in enumerate(roots):
+            value = 1.0
+            for root_index, root in enumerate(roots):
+                if root_index != basis_index:
+                    value *= (point - root) / (basis_root - root)
+            values.append(value)
+        return values
+
+    @staticmethod
+    def _collocation_coefficients(
+        roots: list[float],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        degree = len(roots) - 1
+        coefficients = np.zeros((degree + 1, degree + 1), dtype=float)
+        continuity = np.zeros(degree + 1, dtype=float)
+        for basis_index, basis_root in enumerate(roots):
+            polynomial = np.poly1d([1.0])
+            for root_index, root in enumerate(roots):
+                if root_index != basis_index:
+                    polynomial *= np.poly1d([1.0, -root]) / (basis_root - root)
+            derivative = np.polyder(polynomial)
+            continuity[basis_index] = float(polynomial(1.0))
+            for collocation_index in range(1, degree + 1):
+                coefficients[basis_index, collocation_index] = float(
+                    derivative(roots[collocation_index])
+                )
+        return coefficients, continuity

@@ -139,3 +139,53 @@ class FiniteThrustPropagationRequest(BaseModel):
                     "Constant-performance segments cannot specify an operating command"
                 )
         return self
+
+
+class TargetOrbitRequest(BaseModel):
+    altitude_km: float = Field(ge=0)
+    eccentricity: float = Field(ge=0, lt=1)
+    inclination_deg: float = Field(ge=-180, le=180)
+    raan_deg: float = Field(ge=-360, le=360)
+    argument_of_periapsis_deg: float = Field(ge=-360, le=360)
+
+
+class TransferOptimizationRequest(BaseModel):
+    departure_utc: str
+    arrival_utc: str
+    departure_body: str
+    arrival_body: str
+    departure_orbit: OrbitElementsRequest
+    target_orbit: TargetOrbitRequest
+    initial_mass_kg: float = Field(gt=0)
+    dry_mass_kg: float = Field(gt=0)
+    propulsion: PropulsionRequest
+    force_bodies: list[str] = Field(
+        default_factory=lambda: [
+            "sun",
+            "mercury",
+            "venus",
+            "earth",
+            "moon",
+            "mars",
+            "jupiter",
+            "saturn",
+            "uranus",
+            "neptune",
+        ],
+        min_length=1,
+    )
+    mesh_elements: int = Field(default=12, ge=2, le=40)
+    initial_guess_count: int = Field(default=1, ge=1, le=3)
+    max_iterations: int = Field(default=500, ge=100, le=5000)
+    body_min_distance_factor: float = Field(default=1.1, ge=1)
+    sun_min_distance_factor: float = Field(default=25, ge=1)
+
+    @model_validator(mode="after")
+    def validate_optimization_setup(self) -> "TransferOptimizationRequest":
+        if self.departure_orbit.true_anomaly_deg is None:
+            raise ValueError(
+                "Departure orbit requires an initial true anomaly for optimization"
+            )
+        if self.initial_mass_kg < self.dry_mass_kg:
+            raise ValueError("Initial spacecraft mass cannot be below dry mass")
+        return self

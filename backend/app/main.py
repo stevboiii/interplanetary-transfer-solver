@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
+from app.optimization import TransferOptimizer
 from app.orbits import OrbitElements, OrbitService
 from app.propagation import CartesianState, CoastPropagator
 from app.propulsion import (
@@ -26,6 +27,7 @@ from app.schemas import (
     OrbitReconstructionRequest,
     OrbitResolutionRequest,
     TimeConversionRequest,
+    TransferOptimizationRequest,
     VariablePropulsionRequest,
 )
 
@@ -34,6 +36,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 ephemeris = EphemerisService(BACKEND_ROOT / "kernels")
 orbits = OrbitService(ephemeris)
 propagator = CoastPropagator(ephemeris)
+transfer_optimizer = TransferOptimizer(ephemeris, orbits)
 
 
 def get_app() -> FastAPI:
@@ -248,6 +251,19 @@ def get_app() -> FastAPI:
                 control_segments=control_segments,
                 dry_mass_kg=request.dry_mass_kg,
             )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.post("/optimization/transfer")
+    async def optimize_transfer(
+        request: TransferOptimizationRequest,
+    ) -> dict[str, Any]:
+        try:
+            return transfer_optimizer.optimize(request)
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except (ValueError, TypeError) as exc:

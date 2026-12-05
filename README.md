@@ -48,6 +48,37 @@ Propellant flow uses `dm/dt = -T / (Isp * 9.80665 m/s²)`. Integration stops at
 dry mass rather than allowing the returned trajectory to go below it; the
 response reports `status: "dry_mass_reached"` in that case.
 
+## Single-transfer optimization
+
+`POST /optimization/transfer` solves one fixed departure/arrival epoch pair
+with a third-degree Radau direct-collocation model and IPOPT. The request
+provides `departure_body`, `arrival_body`, `departure_utc`, `arrival_utc`,
+`departure_orbit`, `target_orbit`, wet and dry mass, and the engine model.
+The departure orbit must include `true_anomaly_deg`; the target orbit omits
+it because arrival true anomaly is selected by the optimizer. The target is
+an osculating two-body orbit at the arrival epoch.
+
+`mesh_elements`, `initial_guess_count`, and `max_iterations` control the
+internal solve effort. All selected force bodies plus the departure and
+arrival bodies are included in the gravity model. Collision avoidance uses
+1.10 times each body's reference radius, or 25 times the Sun's radius;
+`body_min_distance_factor` and `sun_min_distance_factor` can override these
+defaults. Distance constraints are checked at the collocation nodes and
+three additional points inside each mesh element.
+
+IPOPT cannot represent discrete engine on/off decisions. The initial NLP
+therefore uses a continuous `engine_activity_fraction` from 0 to 1 for each
+mesh element. Fractional activity represents an averaged duty cycle (with
+thrust and mass flow scaled together), not a literal fractional-throttle
+engine model. Variable-engine thrust and Isp remain coupled by the single
+interpolated operating command. This relaxation does not claim to optimize
+categorical engine modes.
+
+Results report solver termination, convergence, constraint feasibility,
+final mass, propellant consumed, selected arrival phase, sampled path
+clearances, and trajectory controls. `verification_status` remains
+`not_performed`; independent propagation verification is a later milestone.
+
 ## Local API status
 
 The frontend's API status reflects whether the separate FastAPI process is

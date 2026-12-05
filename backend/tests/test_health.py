@@ -240,3 +240,86 @@ def test_finite_thrust_propagation_api_accepts_constant_engine() -> None:
         body = response.json()
         assert body["propulsion"]["kind"] == "constant"
         assert body["samples"][-1]["mass_kg"] < body["samples"][0]["mass_kg"]
+
+
+def test_optimization_api_requires_departure_orbit_phase() -> None:
+    with client:
+        response = client.post(
+            "/optimization/transfer",
+            json={
+                "departure_utc": "2024-01-01T00:00:00Z",
+                "arrival_utc": "2024-01-02T00:00:00Z",
+                "departure_body": "earth",
+                "arrival_body": "mars",
+                "departure_orbit": {
+                    "altitude_km": 300,
+                    "eccentricity": 0.01,
+                    "inclination_deg": 28.5,
+                    "raan_deg": 35,
+                    "argument_of_periapsis_deg": 80,
+                },
+                "target_orbit": {
+                    "altitude_km": 500,
+                    "eccentricity": 0.1,
+                    "inclination_deg": 15,
+                    "raan_deg": 20,
+                    "argument_of_periapsis_deg": 25,
+                },
+                "initial_mass_kg": 1000,
+                "dry_mass_kg": 900,
+                "propulsion": {
+                    "kind": "constant",
+                    "thrust_newtons": 100,
+                    "specific_impulse_seconds": 1000,
+                },
+                "force_bodies": ["sun"],
+            },
+        )
+
+        assert response.status_code == 422
+        assert "initial true anomaly" in response.text
+
+
+def test_optimization_api_returns_feasible_transfer() -> None:
+    with client:
+        response = client.post(
+            "/optimization/transfer",
+            json={
+                "departure_utc": "2024-01-01T00:00:00Z",
+                "arrival_utc": "2024-01-01T00:05:00Z",
+                "departure_body": "earth",
+                "arrival_body": "earth",
+                "departure_orbit": {
+                    "altitude_km": 1000,
+                    "eccentricity": 0,
+                    "inclination_deg": 0,
+                    "raan_deg": 0,
+                    "argument_of_periapsis_deg": 0,
+                    "true_anomaly_deg": 0,
+                },
+                "target_orbit": {
+                    "altitude_km": 1000,
+                    "eccentricity": 0,
+                    "inclination_deg": 0,
+                    "raan_deg": 0,
+                    "argument_of_periapsis_deg": 0,
+                },
+                "initial_mass_kg": 1000,
+                "dry_mass_kg": 900,
+                "propulsion": {
+                    "kind": "constant",
+                    "thrust_newtons": 0.1,
+                    "specific_impulse_seconds": 3000,
+                },
+                "force_bodies": ["sun", "earth"],
+                "mesh_elements": 4,
+                "initial_guess_count": 1,
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "optimized"
+        assert body["solver"]["name"] == "IPOPT"
+        assert body["feasibility"]["passed"] is True
+        assert body["verification_status"] == "not_performed"
