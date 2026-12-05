@@ -8,6 +8,11 @@ import casadi as ca
 import numpy as np
 
 from app.ephemeris import Body, EphemerisService
+from app.lambert import (
+    LambertError,
+    propagate_two_body,
+    solve_lambert_zero_revolution,
+)
 from app.orbits import OrbitElements, OrbitService, perifocal_transform
 from app.propulsion import (
     ConstantPerformanceEngine,
@@ -40,6 +45,15 @@ class PreparedTransfer:
     force_bodies: tuple[Body, ...]
     target_orbit: OrbitElements
     propulsion: PropulsionModel
+
+
+@dataclass(frozen=True)
+class LambertCollocationSeed:
+    arrival_phase: float
+    states_by_time: dict[float, np.ndarray]
+    directions: tuple[np.ndarray, ...]
+    activities: tuple[float, ...]
+    commands: tuple[float, ...]
 
 
 class TransferOptimizer:
@@ -99,6 +113,10 @@ class TransferOptimizer:
                 "scheme": "Radau",
                 "degree": COLLOCATION_DEGREE,
                 "mesh_elements": request.mesh_elements,
+                "initial_guess_method": solver_attempt.get(
+                    "initial_guess_method",
+                    "unknown",
+                ),
                 "engine_control_model": "continuous_duty_cycle_relaxation",
                 "path_constraint_samples_per_element": (
                     COLLOCATION_DEGREE + len(PATH_CHECK_FRACTIONS)
@@ -364,6 +382,25 @@ class TransferOptimizer:
 
         phase_seeds = (0.0, np.pi, np.pi / 2)
         phase_seed = phase_seeds[guess_index % len(phase_seeds)]
+        initial_guess_method = (
+            "linear_alternative" if guess_index else "linear_fallback"
+        )
+        initial_guess_fallback_reason: str | None = None
+        lambert_seed: LambertCollocationSeed | None = None
+        if guess_index == 0:
+            try:
+                lambert_seed = self._build_lambert_collocation_seed(
+                    request,
+                    transfer,
+                    target_semimajor_axis,
+                    element_count,
+                    roots,
+                )
+            except (LambertError, KeyError) as exc:
+                initial_guess_fallback_reason = str(exc)
+            else:
+                initial_guess_method = "lambert_burn_coast_burn"
+                phase_seed = lambert_seed.arrival_phase
         target_seed = self.target_state_numeric(
             transfer,
             target_semimajor_axis,
@@ -530,9 +567,14 @@ class TransferOptimizer:
         opti.set_initial(arrival_phase, phase_seed)
         for node_index, state in enumerate(states):
             fraction = node_index / element_count
+            state_seed = (
+                lambert_seed.states_by_time[round(fraction, 14)] / scales
+                if lambert_seed is not None
+                else (1 - fraction) * start_scaled + fraction * end_scaled
+            )
             opti.set_initial(
                 state,
-                (1 - fraction) * start_scaled + fraction * end_scaled,
+                state_seed,
             )
         for element in range(element_count):
             for collocation_index, state in enumerate(
@@ -540,14 +582,34 @@ class TransferOptimizer:
                 start=1,
             ):
                 fraction = (element + roots[collocation_index]) / element_count
+                state_seed = (
+                    lambert_seed.states_by_time[round(fraction, 14)] / scales
+                    if lambert_seed is not None
+                    else (1 - fraction) * start_scaled + fraction * end_scaled
+                )
                 opti.set_initial(
                     state,
-                    (1 - fraction) * start_scaled + fraction * end_scaled,
+                    state_seed,
                 )
-            opti.set_initial(directions[element], direction_seed)
-            opti.set_initial(activities[element], activity_seed)
+            direction_initial = (
+                lambert_seed.directions[element]
+                if lambert_seed is not None
+                else direction_seed
+            )
+            activity_initial = (
+                lambert_seed.activities[element]
+                if lambert_seed is not None
+                else activity_seed
+            )
+            opti.set_initial(directions[element], direction_initial)
+            opti.set_initial(activities[element], activity_initial)
             if commands:
-                opti.set_initial(commands[element], 0.5)
+                command_initial = (
+                    lambert_seed.commands[element]
+                    if lambert_seed is not None
+                    else 0.5
+                )
+                opti.set_initial(commands[element], command_initial)
 
         solver_options = {
             "print_time": False,
@@ -572,6 +634,8 @@ class TransferOptimizer:
                 "error": str(exc),
                 "feasible": False,
                 "maximum_constraint_violation": None,
+                "initial_guess_method": initial_guess_method,
+                "initial_guess_fallback_reason": initial_guess_fallback_reason,
             }
 
         stats = solution.stats()
@@ -636,6 +700,8 @@ class TransferOptimizer:
         )
         attempt = {
             "initial_guess_index": guess_index,
+            "initial_guess_method": initial_guess_method,
+            "initial_guess_fallback_reason": initial_guess_fallback_reason,
             "solver_converged": solver_converged,
             "termination_status": str(stats.get("return_status", "unknown")),
             "iterations": int(stats.get("iter_count", 0)),
@@ -684,6 +750,309 @@ class TransferOptimizer:
             "control_history": control_history,
         }
         return candidate, attempt
+
+    def _build_lambert_collocation_seed(
+        self,
+        request: TransferOptimizationRequest,
+        transfer: PreparedTransfer,
+        target_semimajor_axis: float,
+        element_count: int,
+        roots: list[float],
+    ) -> LambertCollocationSeed:
+        duration = transfer.end_et - transfer.start_et
+        if transfer.departure_body.key == transfer.arrival_body.key:
+            raise LambertError(
+                "Lambert body-center initialization is not used for same-body transfers"
+            )
+        departure_body_state = self.ephemeris.state_at_et(
+            transfer.start_et,
+            transfer.departure_body.key,
+        )
+        sun_departure_state = self.ephemeris.state_at_et(
+            transfer.start_et,
+            "sun",
+        )
+        sun_arrival_state = self.ephemeris.state_at_et(
+            transfer.end_et,
+            "sun",
+        )
+        departure_position_heliocentric = (
+            np.asarray(departure_body_state["position_km"], dtype=float)
+            - np.asarray(sun_departure_state["position_km"], dtype=float)
+        )
+        arrival_position_heliocentric = (
+            transfer.arrival_body_position_km
+            - np.asarray(sun_arrival_state["position_km"], dtype=float)
+        )
+        sun = self.ephemeris.get_body("sun")
+        lambert = solve_lambert_zero_revolution(
+            departure_position_heliocentric,
+            arrival_position_heliocentric,
+            duration,
+            sun.gravitational_parameter_km3_s2,
+        )
+
+        normalized_times = sorted(
+            {
+                round(node_index / element_count, 14)
+                for node_index in range(element_count + 1)
+            }
+            | {
+                round((element + roots[collocation_index]) / element_count, 14)
+                for element in range(element_count)
+                for collocation_index in range(1, len(roots))
+            }
+        )
+        reference_relative_states = propagate_two_body(
+            departure_position_heliocentric,
+            lambert.departure_velocity_km_s,
+            np.asarray(normalized_times, dtype=float) * duration,
+            sun.gravitational_parameter_km3_s2,
+        )
+        reference_states = []
+        for index, normalized_time in enumerate(normalized_times):
+            sun_state = self.ephemeris.state_at_et(
+                transfer.start_et + duration * normalized_time,
+                "sun",
+            )
+            sun_barycentric_state = np.concatenate(
+                (
+                    np.asarray(sun_state["position_km"], dtype=float),
+                    np.asarray(sun_state["velocity_km_s"], dtype=float),
+                )
+            )
+            reference_states.append(
+                reference_relative_states[index] + sun_barycentric_state
+            )
+        reference_states = np.asarray(reference_states, dtype=float)
+        reference_by_time = {
+            normalized_time: reference_states[index]
+            for index, normalized_time in enumerate(normalized_times)
+        }
+
+        lambert_arrival_velocity_barycentric = (
+            np.asarray(sun_arrival_state["velocity_km_s"], dtype=float)
+            + lambert.arrival_velocity_km_s
+        )
+        phase_candidates = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
+        target_candidates = [
+            self.target_state_numeric(
+                transfer,
+                target_semimajor_axis,
+                float(phase),
+            )
+            for phase in phase_candidates
+        ]
+        phase_index = int(
+            np.argmin(
+                [
+                    np.linalg.norm(
+                        candidate[3:] - lambert_arrival_velocity_barycentric
+                    )
+                    for candidate in target_candidates
+                ]
+            )
+        )
+        arrival_phase = float(phase_candidates[phase_index])
+        target_state = target_candidates[phase_index]
+
+        departure_delta_position = (
+            transfer.departure_state[:3] - reference_by_time[0.0][:3]
+        )
+        departure_delta_velocity = (
+            transfer.departure_state[3:6] - reference_by_time[0.0][3:6]
+        )
+        arrival_delta_position = target_state[:3] - reference_by_time[1.0][:3]
+        arrival_delta_velocity = target_state[3:6] - reference_by_time[1.0][3:6]
+
+        def corrected_reference(normalized_time: float) -> np.ndarray:
+            time_value = round(float(normalized_time), 14)
+            reference = reference_by_time[time_value]
+            fraction = float(normalized_time)
+            fraction_squared = fraction * fraction
+            fraction_cubed = fraction_squared * fraction
+            h00 = 2.0 * fraction_cubed - 3.0 * fraction_squared + 1.0
+            h10 = fraction_cubed - 2.0 * fraction_squared + fraction
+            h01 = -2.0 * fraction_cubed + 3.0 * fraction_squared
+            h11 = fraction_cubed - fraction_squared
+            dh00 = (6.0 * fraction_squared - 6.0 * fraction) / duration
+            dh10 = 3.0 * fraction_squared - 4.0 * fraction + 1.0
+            dh01 = (-6.0 * fraction_squared + 6.0 * fraction) / duration
+            dh11 = 3.0 * fraction_squared - 2.0 * fraction
+            correction_position = (
+                h00 * departure_delta_position
+                + h10 * duration * departure_delta_velocity
+                + h01 * arrival_delta_position
+                + h11 * duration * arrival_delta_velocity
+            )
+            correction_velocity = (
+                dh00 * departure_delta_position
+                + dh10 * departure_delta_velocity
+                + dh01 * arrival_delta_position
+                + dh11 * arrival_delta_velocity
+            )
+            return np.concatenate(
+                (
+                    reference[:3] + correction_position,
+                    reference[3:] + correction_velocity,
+                )
+            )
+
+        departure_delta_v = (
+            lambert.departure_velocity_km_s
+            + np.asarray(sun_departure_state["velocity_km_s"], dtype=float)
+            - transfer.departure_state[3:6]
+        )
+        arrival_delta_v = (
+            target_state[3:6] - lambert_arrival_velocity_barycentric
+        )
+        command = None
+        if isinstance(transfer.propulsion, VariablePerformanceEngine):
+            performance_points = transfer.propulsion.points
+            command_index = max(
+                range(len(performance_points)),
+                key=lambda index: performance_points[index].thrust_newtons,
+            )
+            command = command_index / (len(performance_points) - 1)
+        performance = transfer.propulsion.operating_point(command)
+        mass_flow_rate = (
+            performance.thrust_newtons
+            / (performance.specific_impulse_seconds * STANDARD_GRAVITY_M_S2)
+        )
+        element_duration = duration / element_count
+
+        def estimated_burn_duration(delta_v_km_s: np.ndarray, mass_kg: float) -> float:
+            delta_v_m_s = float(np.linalg.norm(delta_v_km_s)) * 1000.0
+            if delta_v_m_s <= 1e-9:
+                return 0.0
+            final_mass = mass_kg * np.exp(
+                -delta_v_m_s
+                / (
+                    performance.specific_impulse_seconds
+                    * STANDARD_GRAVITY_M_S2
+                )
+            )
+            return (mass_kg - final_mass) / mass_flow_rate
+
+        departure_burn_duration = min(
+            estimated_burn_duration(
+                departure_delta_v,
+                request.initial_mass_kg,
+            ),
+            0.35 * duration,
+        )
+        estimated_departure_mass = max(
+            request.dry_mass_kg,
+            request.initial_mass_kg
+            - mass_flow_rate * departure_burn_duration,
+        )
+        arrival_burn_duration = min(
+            estimated_burn_duration(arrival_delta_v, estimated_departure_mass),
+            0.35 * duration,
+        )
+        total_burn_duration = departure_burn_duration + arrival_burn_duration
+        if total_burn_duration > 0.7 * duration:
+            scale = 0.7 * duration / total_burn_duration
+            departure_burn_duration *= scale
+            arrival_burn_duration *= scale
+
+        activities: list[float] = []
+        directions: list[np.ndarray] = []
+        departure_direction = self._unit_direction(
+            departure_delta_v,
+            transfer.departure_state[3:6],
+        )
+        arrival_direction = self._unit_direction(
+            arrival_delta_v,
+            lambert_arrival_velocity_barycentric,
+        )
+        for element in range(element_count):
+            interval_start = element * element_duration
+            interval_end = (element + 1) * element_duration
+            departure_active = max(
+                0.0,
+                min(interval_end, departure_burn_duration) - interval_start,
+            )
+            arrival_start = duration - arrival_burn_duration
+            arrival_active = max(
+                0.0,
+                interval_end - max(interval_start, arrival_start),
+            )
+            activity = min(
+                1.0,
+                (departure_active + arrival_active) / element_duration,
+            )
+            activities.append(activity)
+            if arrival_active > 0:
+                directions.append(arrival_direction)
+            elif departure_active > 0:
+                directions.append(departure_direction)
+            else:
+                directions.append(departure_direction)
+
+        requested_propellant = (
+            mass_flow_rate
+            * element_duration
+            * sum(activities)
+        )
+        available_propellant = max(
+            0.0,
+            request.initial_mass_kg - request.dry_mass_kg,
+        )
+        if requested_propellant > available_propellant and requested_propellant > 0:
+            activity_scale = (
+                available_propellant / requested_propellant
+            ) * (1.0 - 1e-12)
+            activities = [
+                activity * activity_scale for activity in activities
+            ]
+
+        def mass_at(normalized_time: float) -> float:
+            elapsed = min(max(normalized_time, 0.0), 1.0) * duration
+            propellant_used = 0.0
+            for element, activity in enumerate(activities):
+                active_interval = min(
+                    max(elapsed - element * element_duration, 0.0),
+                    element_duration,
+                )
+                propellant_used += (
+                    activity * mass_flow_rate * active_interval
+                )
+            return max(
+                request.dry_mass_kg,
+                request.initial_mass_kg - propellant_used,
+            )
+
+        states_by_time = {
+            normalized_time: np.concatenate(
+                (
+                    corrected_reference(normalized_time),
+                    [mass_at(normalized_time)],
+                )
+            )
+            for normalized_time in normalized_times
+        }
+        commands = tuple(
+            float(command) if command is not None else 0.0
+            for _ in range(element_count)
+        )
+        return LambertCollocationSeed(
+            arrival_phase=arrival_phase,
+            states_by_time=states_by_time,
+            directions=tuple(directions),
+            activities=tuple(activities),
+            commands=commands,
+        )
+
+    @staticmethod
+    def _unit_direction(vector: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+        norm = float(np.linalg.norm(vector))
+        if norm > 1e-12:
+            return vector / norm
+        fallback_norm = float(np.linalg.norm(fallback))
+        if fallback_norm > 1e-12:
+            return fallback / fallback_norm
+        return np.array([1.0, 0.0, 0.0])
 
     def _dynamics(
         self,

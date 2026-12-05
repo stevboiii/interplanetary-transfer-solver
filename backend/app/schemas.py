@@ -225,7 +225,7 @@ class PorkchopGridBatchRequest(BaseModel):
     departure_window_end: date
     arrival_window_start: date
     arrival_window_end: date
-    batch_offset: int = Field(default=0, ge=0, lt=625)
+    batch_offset: int = Field(default=0, ge=0, lt=64)
     batch_size: int = Field(default=1, ge=1, le=5)
 
     @model_validator(mode="after")

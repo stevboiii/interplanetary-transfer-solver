@@ -58,6 +58,15 @@ The departure orbit must include `true_anomaly_deg`; the target orbit omits
 it because arrival true anomaly is selected by the optimizer. The target is
 an osculating two-body orbit at the arrival epoch.
 
+The primary initial guess uses a zero-revolution, short-way Lambert
+reference between the departure and arrival body centers, sampled as a
+heliocentric two-body arc and converted to the barycentric frame. Endpoint
+corrections match the configured departure and target orbits. A
+departure-burn/coast/arrival-burn schedule seeds thrust directions and mass
+flow; the Lambert reference does not constrain the optimized trajectory.
+If the Lambert seed cannot be built, the solver reports that it used the
+legacy linear fallback.
+
 `mesh_elements`, `initial_guess_count`, and `max_iterations` control the
 internal solve effort. All selected force bodies plus the departure and
 arrival bodies are included in the gravity model. Collision avoidance uses
@@ -103,7 +112,7 @@ unavailable.
 ## Porkchop grid
 
 `POST /optimization/grid/batch` computes a row-major batch from a fixed
-25 × 25 grid. The request contains a normal `mission` object for
+8 × 8 grid (64 date pairs). The request contains a normal `mission` object for
 `/optimization/transfer`, four date-only window endpoints, `batch_offset`,
 and `batch_size` (1–5). Each date window is sampled evenly with both
 endpoints included. Arrival epochs that are not after departure are marked
@@ -157,7 +166,7 @@ their status and any available failure reason. The grid endpoint requires
 TudatPy whenever a batch contains an arrival-after-departure point and
 returns HTTP 503 if it is unavailable.
 
-The workspace submits one point per request, updates the 25 × 25 plot as
+The workspace submits one point per request, updates the 8 × 8 plot as
 responses arrive, and can stop after the in-flight point finishes. Results
 and trajectories are retained in page memory only and are lost on reload.
 Verified cells are selectable to show their stored trajectory without

@@ -24,7 +24,7 @@ const bodies = [
   "Uranus",
   "Neptune",
 ];
-const gridSize = 25;
+const gridSize = 8;
 const totalGridPoints = gridSize * gridSize;
 
 function Field({
@@ -601,7 +601,7 @@ export function SimulatorWorkspace() {
               type="submit"
               form="mission-form"
             >
-              Run 25 × 25 analysis
+              Run 8 × 8 analysis
             </button>
           )}
         </div>

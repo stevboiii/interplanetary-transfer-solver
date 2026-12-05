@@ -9,7 +9,7 @@ from app.schemas import PorkchopGridBatchRequest, TrajectoryVerificationRequest
 from app.verification import TrajectoryVerifier
 
 
-GRID_SIZE = 25
+GRID_SIZE = 8
 GRID_POINT_COUNT = GRID_SIZE * GRID_SIZE
 
 

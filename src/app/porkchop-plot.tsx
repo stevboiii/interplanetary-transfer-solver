@@ -1,12 +1,14 @@
 import type { PorkchopGridCell } from "./porkchop-types";
 
-const GRID_SIZE = 25;
+const GRID_SIZE = 8;
 const VIEW_SIZE = 520;
 const PLOT_X = 74;
 const PLOT_Y = 24;
 const PLOT_SIZE = 410;
 const CELL_SIZE = PLOT_SIZE / GRID_SIZE;
-const AXIS_TICKS = [0, 6, 12, 18, 24];
+const AXIS_TICKS = Array.from({ length: 5 }, (_, index) =>
+  Math.round((index * (GRID_SIZE - 1)) / 4),
+);
 const LOW_PROPELLANT_RGB = [8, 48, 107];
 const MID_PROPELLANT_RGB = [245, 245, 245];
 const HIGH_PROPELLANT_RGB = [127, 0, 0];
@@ -99,7 +101,7 @@ export function PorkchopPlot({
         <svg
           viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}
           role="img"
-          aria-label={`25 by 25 departure and arrival date grid. ${verifiedValues.length} points are verified; ${completedCount} points are complete.`}
+          aria-label={`${GRID_SIZE} by ${GRID_SIZE} departure and arrival date grid. ${verifiedValues.length} points are verified; ${completedCount} points are complete.`}
         >
           <rect
             x={PLOT_X}
@@ -157,7 +159,11 @@ export function PorkchopPlot({
                   x={x}
                   y={PLOT_Y + PLOT_SIZE + 17}
                   textAnchor={
-                    index === 0 ? "start" : index === 24 ? "end" : "middle"
+                    index === 0
+                      ? "start"
+                      : index === GRID_SIZE - 1
+                        ? "end"
+                        : "middle"
                   }
                 >
                   {formatDate(

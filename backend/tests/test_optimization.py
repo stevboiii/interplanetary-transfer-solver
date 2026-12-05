@@ -94,6 +94,12 @@ def test_optimizer_converges_with_multiple_initial_guesses() -> None:
     assert result["verification_status"] == "not_performed"
     assert result["metrics"]["initial_mass_kg"] == 1000
     assert result["metrics"]["final_mass_kg"] >= 900
+    assert result["initial_guess_attempts"][0]["initial_guess_method"] == (
+        "linear_fallback"
+    )
+    assert "same-body" in result["initial_guess_attempts"][0][
+        "initial_guess_fallback_reason"
+    ]
     assert result["trajectory"][-1]["elapsed_seconds"] == 300
     assert result["optimizer"]["method"] == "direct collocation"
     assert result["optimizer"]["engine_control_model"] == (

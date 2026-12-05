@@ -25,7 +25,7 @@ as the final trajectory solution.
     bodies.
 -   Allow the optimizer to select the arrival phase on the user-defined
     target orbit.
--   Generate an initial 25 × 25 porkchop grid.
+-   Generate an initial 8 × 8 porkchop grid (64 date pairs).
 -   Allow the user to request an exact optimization for a date pair
     between precomputed grid points.
 -   Display trajectory, thrust arcs, coast intervals, and relevant
@@ -439,11 +439,34 @@ enforcement and/or independent dense trajectory checking.
 
 ### 6.6 Initial guesses and convergence
 
-The optimizer shall support multiple initial guesses for difficult
-problems where practical. Initial guesses may be generated using simple
-transfer approximations, neighboring solutions, or other heuristics. Any
-Lambert or impulsive solution may be used only as an initial guess; it
-shall not constrain the final finite-thrust trajectory.
+For each fixed date pair, the optimizer shall use a physics-informed
+initial guess based on a zero-revolution, short-way Lambert transfer
+between the departure and arrival body-center positions at the selected
+epochs. Solve the Lambert problem in a heliocentric inertial frame, then
+express its sampled states in the common barycentric frame used by the
+n-body dynamics. This Lambert arc is a reference for initialization only;
+it shall not constrain the final finite-thrust trajectory.
+
+Construct the initial spacecraft state history around the Lambert
+reference while satisfying the actual departure-orbit and target-orbit
+boundary states. Use the Lambert arrival velocity to select an initial
+arrival-orbit phase, but leave that phase free for the optimizer to
+change.
+
+Initialize the control history with a departure burn, an intervening
+coast, and an arrival burn. Approximate the burn directions using the
+velocity changes between the Lambert reference and the corresponding
+orbit boundary states. Estimate burn intervals and engine operating
+commands from those velocity changes and the configured propulsion
+model. Integrate the assumed thrust history to initialize spacecraft
+mass consistently: mass flow shall follow the selected thrust and
+specific impulse during burns and be zero during coast. The optimizer
+shall remain free to adjust the state and controls.
+
+If a Lambert reference cannot be constructed, any fallback initial guess
+must be identified explicitly in diagnostics; the optimizer shall not
+silently claim that a Lambert-based seed was used. Multiple initial
+guesses may be used for difficult problems where practical.
 
 For each result, record:
 
@@ -461,7 +484,7 @@ physically verified.
 
 ### 7.1 Initial grid
 
-The initial porkchop plot shall use a 25 × 25 grid spanning the
+The initial porkchop plot shall use an 8 × 8 grid (64 points) spanning the
 user-specified departure and arrival time windows. Each grid point
 corresponds to a fixed departure epoch and arrival epoch and requires a
 separate trajectory optimization.
@@ -538,9 +561,9 @@ date pair.
 
 The frontend shall show progress and distinguish pending, completed,
 infeasible, failed, and verified results. The initial implementation may
-process calculations in batches to fit hosting execution limits. If a
-full 25 × 25 grid cannot fit within one API invocation, the frontend
-shall request and display smaller batches. No database or persistent job
+process calculations in batches to fit hosting execution limits. If the
+full grid cannot fit within one API invocation, the frontend shall
+request and display smaller batches. No database or persistent job
 queue is required initially.
 
 ## 8. Independent Trajectory Verification
@@ -680,107 +703,7 @@ promoted into scope:
 -   Persistent storage, accounts, or background job processing if later
     required by performance or usability.
 
-## 12. Development Milestones
-
-### Milestone 1 --- Project skeleton and deployment test
-
--   Set up the Next.js/React/TypeScript frontend.
--   Set up the Python/FastAPI backend.
--   Deploy a minimal frontend and Python API.
--   Test installation/import of CasADi, IPOPT, TudatPy, and SPICE
-    dependencies in the target hosting environment.
--   Confirm function limits and basic API request/response behavior.
-
-### Milestone 2 --- Body data and time conversion
-
--   Load required SPICE kernels, including the leap-second kernel.
--   Implement UTC-to-SPICE-ET/TDB conversion.
--   Retrieve body states in the selected barycentric inertial frame.
--   Validate body positions and velocities against reference
-    SPICE/Horizons results.
-
-### Milestone 3 --- Orbit and frame transformations
-
--   Parse user orbital elements.
--   Convert altitude to semi-major axis using the defined reference
-    radius.
--   Convert body-centered orbital states to barycentric Cartesian
-    states.
--   Test initial and target orbit reconstruction.
-
-### Milestone 4 --- N-body propagation
-
--   Implement the spacecraft state and configured point-mass gravity
-    model.
--   Propagate a ballistic/coasting spacecraft trajectory.
--   Compare results against TudatPy.
-
-### Milestone 5 --- Propulsion models
-
--   Implement constant thrust and constant specific impulse.
--   Implement mass depletion and engine-off coast intervals.
--   Implement variable engine performance using the user-provided
-    performance table and documented continuous interpolation
-    assumption.
--   Test thrust, Isp, and mass-flow calculations.
-
-### Milestone 6 --- Single-transfer optimization
-
--   Formulate the finite-thrust optimal-control problem in CasADi.
--   Implement direct collocation and IPOPT solution.
--   Enforce departure and target-orbit arrival boundary conditions.
--   Optimize arrival orbital phase.
--   Maximize final mass subject to propulsion, dry-mass, and
-    minimum-distance constraints.
--   Test convergence, feasibility, and multiple initial guesses.
-
-### Milestone 7 --- Independent verification
-
--   Reconstruct optimized controls for TudatPy propagation.
--   Compare propagated states and terminal conditions.
--   Implement separate optimization and verification statuses.
--   Reject or flag trajectories that fail verification.
-
-### Milestone 8 --- Porkchop grid
-
--   Generate the initial 25 × 25 date grid.
--   Solve grid points in batches.
--   Display results progressively.
--   Store grid-point solutions in browser-session memory.
--   Add infeasible/failed/verified status handling.
-
-### Milestone 9 --- Exact-point optimization
-
--   Detect clicks between precomputed grid points.
--   Select nearby successful solutions as warm starts.
--   Optimize the exact selected epochs.
--   Display pending, successful, infeasible, and failed states
-    accurately.
-
-### Milestone 10 --- Visualization and exports
-
--   Implement the solar-system 3D overview and selected trajectory
-    display.
--   Add animation, camera controls, thrust/coast visualization, and
-    event list.
--   Implement mission JSON import/export and trajectory CSV export.
-
-### Milestone 11 --- Performance and robustness
-
--   Profile propagation and optimization.
--   Improve warm starts, batching, and parallelization.
--   Add input validation and clear error messages.
--   Validate time/frame consistency and numerical tolerances across
-    supported bodies.
-
-### Milestone 12 --- Future extensions
-
--   Evaluate higher-resolution/adaptive porkchop grids.
--   Evaluate true discrete engine-mode optimization.
--   Expand body catalogue and force models.
--   Investigate kOS (Kerbal Operating System) guidance/export.
-
-## 13. Important Engineering Rules
+## 12. Important Engineering Rules
 
 -   Do not substitute a Lambert solution for the optimized finite-thrust
     trajectory. It may only be used to generate an initial guess.

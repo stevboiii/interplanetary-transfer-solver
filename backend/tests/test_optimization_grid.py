@@ -51,9 +51,9 @@ def build_grid_request(
     return PorkchopGridBatchRequest(
         mission=build_mission(),
         departure_window_start=date(2031, 1, 1),
-        departure_window_end=date(2031, 1, 25),
+        departure_window_end=date(2031, 1, 8),
         arrival_window_start=date(2031, 1, 1),
-        arrival_window_end=date(2031, 1, 25),
+        arrival_window_end=date(2031, 1, 8),
         batch_offset=batch_offset,
         batch_size=batch_size,
     )
@@ -101,6 +101,9 @@ class FakeVerifier:
 
 
 def test_grid_batches_return_per_point_status_and_verified_metrics() -> None:
+    assert GRID_SIZE == 8
+    assert GRID_POINT_COUNT == 64
+
     optimizer = FakeOptimizer()
     verifier = FakeVerifier()
     service = PorkchopGridService(optimizer, verifier)
@@ -137,14 +140,14 @@ def test_grid_batch_crosses_row_and_finishes_at_grid_boundary() -> None:
     verifier = FakeVerifier()
     service = PorkchopGridService(optimizer, verifier)
 
-    batch = service.run_batch(build_grid_request(batch_offset=24, batch_size=3))
+    batch = service.run_batch(build_grid_request(batch_offset=7, batch_size=3))
 
-    assert [point["flat_index"] for point in batch["points"]] == [24, 25, 26]
+    assert [point["flat_index"] for point in batch["points"]] == [7, 8, 9]
     assert [
         (point["departure_index"], point["arrival_index"])
         for point in batch["points"]
-    ] == [(0, 24), (1, 0), (1, 1)]
-    assert batch["next_offset"] == 27
+    ] == [(0, 7), (1, 0), (1, 1)]
+    assert batch["next_offset"] == 10
     assert batch["complete"] is False
 
     final_batch = service.run_batch(
@@ -177,6 +180,14 @@ def test_grid_request_requires_increasing_windows() -> None:
     data["arrival_window_end"] = date(2031, 1, 1)
 
     with pytest.raises(ValueError, match="Arrival window end must be after its start"):
+        PorkchopGridBatchRequest.model_validate(data)
+
+
+def test_grid_batch_offset_cannot_exceed_64_point_grid() -> None:
+    data = build_grid_request().model_dump()
+    data["batch_offset"] = GRID_POINT_COUNT
+
+    with pytest.raises(ValueError):
         PorkchopGridBatchRequest.model_validate(data)
 
 
