@@ -168,11 +168,18 @@ physical distance scale.
 
 ## Local API status
 
-The frontend's API status reflects whether the separate FastAPI process is
-running at `NEXT_PUBLIC_BACKEND_URL`. It is expected to show unavailable when
-that local process is stopped. Start it using the command above. Hosting the
-frontend on Vercel does not deploy this API automatically; deploy the Python
-service separately and configure the frontend URL when ready.
+The frontend requires the separate FastAPI process at `NEXT_PUBLIC_BACKEND_URL`.
+If analysis reports that it cannot reach the API, start the backend using the
+command above, confirm the URL, and check that `BACKEND_CORS_ORIGINS` contains
+the frontend's exact origin. The local default allows both
+`http://localhost:3000` and `http://127.0.0.1:3000`. The grid also requires
+TudatPy for independent verification.
+
+Hosting the frontend on Vercel does not deploy this API automatically. Deploy
+the Python service separately, set `NEXT_PUBLIC_BACKEND_URL` in the Vercel
+project to the API's public URL, and set `BACKEND_CORS_ORIGINS` on the backend
+to the Vercel frontend origin. Do not leave the frontend URL at localhost in a
+deployed environment.
 
 TudatPy is distributed through the `tudat-team` Conda channel rather than
 the configured PyPI index. Create an environment for independent

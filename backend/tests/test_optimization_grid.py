@@ -118,6 +118,7 @@ def test_grid_batches_return_per_point_status_and_verified_metrics() -> None:
         (point["departure_index"], point["arrival_index"])
         for point in batch["points"]
     ] == [(0, 0), (0, 1)]
+    assert len(optimizer.optimization_requests) == 1
     assert "propellant_consumed_kg" not in batch["points"][0]
     assert batch["points"][1]["propellant_consumed_kg"] == 10
     assert batch["points"][1]["verification_status"] == "verified"

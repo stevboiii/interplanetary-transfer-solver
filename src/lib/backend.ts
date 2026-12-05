@@ -32,6 +32,11 @@ export async function getBackendHealth(timeoutMs = 3000): Promise<BackendHealth>
     if (error instanceof DOMException && error.name === "AbortError") {
       throw new Error("Backend health request timed out");
     }
+    if (error instanceof TypeError) {
+      throw new Error(
+        `Could not reach the API at ${baseUrl}. Check that FastAPI is running, NEXT_PUBLIC_BACKEND_URL is correct, and BACKEND_CORS_ORIGINS includes this site.`,
+      );
+    }
     throw error;
   } finally {
     clearTimeout(timeout);

@@ -1,6 +1,7 @@
+import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, get_app
 
 
 client = TestClient(app)
@@ -14,6 +15,24 @@ def test_health_and_kernels() -> None:
         assert body["status"] == "ok"
         assert body["kernels"]["loaded"] is True
         assert body["kernels"]["frame"] == "J2000"
+
+
+def test_default_cors_allows_localhost_and_loopback_frontends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BACKEND_CORS_ORIGINS", raising=False)
+    test_app = get_app()
+    headers = {
+        "Origin": "http://127.0.0.1:3000",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    }
+
+    with TestClient(test_app) as test_client:
+        response = test_client.options("/optimization/grid/batch", headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
 
 
 def test_time_conversion() -> None:

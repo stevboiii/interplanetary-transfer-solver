@@ -499,7 +499,9 @@ export function SimulatorWorkspace() {
       }
     } catch (error) {
       const errorMessage =
-        error instanceof Error
+        error instanceof TypeError
+          ? `Could not reach the API at ${backendUrl}. Check that FastAPI is running, NEXT_PUBLIC_BACKEND_URL is correct, and BACKEND_CORS_ORIGINS includes this site.`
+          : error instanceof Error
           ? error.message
           : "The grid analysis request failed.";
       const runningPoint = pendingCells.find(
@@ -766,7 +768,7 @@ export function SimulatorWorkspace() {
             <div className="analysis-visuals">
               <section className="visual-card" aria-labelledby="porkchop-title">
                 <div className="visual-card-heading">
-                  <h3 id="porkchop-title">Propellant porkchop</h3>
+                  <h3 id="porkchop-title">Porkchop plot</h3>
                   <p>Verified propellant consumption · kg</p>
                 </div>
                 <PorkchopPlot

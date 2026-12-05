@@ -55,7 +55,10 @@ def get_app() -> FastAPI:
     app = FastAPI(title="Interplanetary Transfer Solver API", version="0.1.0", lifespan=lifespan)
     origins = [
         origin.strip()
-        for origin in os.getenv("BACKEND_CORS_ORIGINS", "http://localhost:3000").split(",")
+        for origin in os.getenv(
+            "BACKEND_CORS_ORIGINS",
+            "http://localhost:3000,http://127.0.0.1:3000",
+        ).split(",")
         if origin.strip()
     ]
     app.add_middleware(

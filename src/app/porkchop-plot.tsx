@@ -7,6 +7,9 @@ const PLOT_Y = 24;
 const PLOT_SIZE = 410;
 const CELL_SIZE = PLOT_SIZE / GRID_SIZE;
 const AXIS_TICKS = [0, 6, 12, 18, 24];
+const LOW_PROPELLANT_RGB = [8, 48, 107];
+const MID_PROPELLANT_RGB = [245, 245, 245];
+const HIGH_PROPELLANT_RGB = [127, 0, 0];
 
 function formatDate(value: string) {
   if (!value) return "—";
@@ -17,18 +20,32 @@ function formatDate(value: string) {
   });
 }
 
+function interpolateColor(start: number[], end: number[], ratio: number) {
+  const channels = start.map((channel, index) =>
+    Math.round(channel + (end[index] - channel) * ratio)
+      .toString(16)
+      .padStart(2, "0"),
+  );
+  return `#${channels.join("")}`;
+}
+
+function propellantColor(value: number, min: number, max: number) {
+  const ratio = max > min ? (value - min) / (max - min) : 0.5;
+  return ratio <= 0.5
+    ? interpolateColor(LOW_PROPELLANT_RGB, MID_PROPELLANT_RGB, ratio * 2)
+    : interpolateColor(
+        MID_PROPELLANT_RGB,
+        HIGH_PROPELLANT_RGB,
+        (ratio - 0.5) * 2,
+      );
+}
+
 function cellFill(cell: PorkchopGridCell, min: number, max: number) {
-  if (cell.status === "running") return "#e9a23b";
-  if (cell.status === "infeasible") return "#d9dde2";
-  if (cell.status === "failed") return "#cf6666";
+  if (cell.status === "infeasible") return "#454a52";
   if (cell.status !== "verified" || cell.propellantConsumedKg === undefined) {
-    return "#f0f2f4";
+    return "transparent";
   }
-  const ratio =
-    max > min
-      ? (cell.propellantConsumedKg - min) / (max - min)
-      : 0.5;
-  return `hsl(${210 - ratio * 175} 68% 48%)`;
+  return propellantColor(cell.propellantConsumedKg, min, max);
 }
 
 function describeCell(cell: PorkchopGridCell) {
@@ -77,7 +94,7 @@ export function PorkchopPlot({
   ).length;
 
   return (
-    <div className="porkchop-plot">
+    <div className="porkchop-chart-layout">
       <div className="porkchop-chart">
         <svg
           viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}
@@ -104,7 +121,7 @@ export function PorkchopPlot({
                 y={y}
                 width={CELL_SIZE}
                 height={CELL_SIZE}
-                className="porkchop-cell"
+                className={`porkchop-cell status-${cell.status}`}
                 fill={cellFill(cell, minPropellant, maxPropellant)}
                 role="button"
                 tabIndex={isSelectable ? 0 : -1}
@@ -179,13 +196,14 @@ export function PorkchopPlot({
           </div>
         )}
       </div>
-      {verifiedValues.length > 0 && (
-        <div className="porkchop-color-scale" aria-label="Verified propellant color range">
-          <span>{minPropellant.toFixed(1)} kg</span>
-          <span className="porkchop-color-gradient" />
-          <span>{maxPropellant.toFixed(1)} kg</span>
-        </div>
-      )}
+      <div
+        className="porkchop-color-scale"
+        aria-label="Propellant consumed color scale: red is highest, blue is lowest"
+      >
+        <span>{verifiedValues.length ? `${maxPropellant.toFixed(1)} kg` : "—"}</span>
+        <span className="porkchop-color-gradient" />
+        <span>{verifiedValues.length ? `${minPropellant.toFixed(1)} kg` : "—"}</span>
+      </div>
     </div>
   );
 }
