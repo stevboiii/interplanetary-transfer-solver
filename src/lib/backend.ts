@@ -9,10 +9,12 @@ export type BackendHealth = {
 };
 
 export function getBackendBaseUrl() {
-  return (
-    process.env.NEXT_PUBLIC_BACKEND_URL?.replace(/\/$/, "") ??
-    "http://localhost:8000"
-  );
+  const configuredUrl = process.env.NEXT_PUBLIC_BACKEND_URL?.trim();
+  const fallbackUrl =
+    process.env.NODE_ENV === "production"
+      ? "https://interplanetary-transfer-solver-production.up.railway.app"
+      : "http://localhost:8000";
+  return (configuredUrl || fallbackUrl).replace(/\/+$/, "");
 }
 
 export async function getBackendHealth(timeoutMs = 3000): Promise<BackendHealth> {
