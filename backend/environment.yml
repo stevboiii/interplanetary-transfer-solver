@@ -5,8 +5,8 @@ channels:
   - conda-forge
 
 dependencies:
-  - python=3.10
-  - tudatpy
+  - python=3.12
+  - tudatpy=1.1.0
   - casadi
   - spiceypy
   - fastapi

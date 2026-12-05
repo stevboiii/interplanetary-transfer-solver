@@ -186,8 +186,10 @@ unset; local development still defaults to `http://localhost:8000`. Set
 the public Railway URL.
 
 The backend Docker image creates its Conda environment from
-`backend/environment.yml`; runtime modules imported by the API, including
-CasADi and SpiceyPy, must be listed there. After changing this file, trigger a
+`backend/environment.yml`, pinned to Python 3.12 and TudatPy 1.1.0. Runtime
+modules imported by the API, including CasADi and SpiceyPy, must be listed
+there. The image build imports TudatPy's native modules to detect missing
+runtime libraries before deployment. After changing this file, trigger a
 Railway image rebuild and redeploy.
 
 The Docker build downloads and checksum-verifies the required SPICE kernels
