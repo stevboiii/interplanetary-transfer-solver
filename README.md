@@ -188,9 +188,11 @@ the public Railway URL.
 The backend Docker image creates its Conda environment from
 `backend/environment.yml`, pinned to Python 3.12 and TudatPy 1.1.0. Runtime
 modules imported by the API, including CasADi and SpiceyPy, must be listed
-there. The image build imports TudatPy's native modules to detect missing
-runtime libraries before deployment. After changing this file, trigger a
-Railway image rebuild and redeploy.
+there. The image build downloads and checksum-verifies TudatPy's required
+quadrature, station-location, and Earth-orientation resources before importing
+its native modules. This catches missing resources or runtime libraries before
+deployment without including the full 1.5 GB resource archive. After changing
+this file, trigger a Railway image rebuild and redeploy.
 
 The Docker build downloads and checksum-verifies the required SPICE kernels
 from JPL NAIF using `backend/scripts/download_kernels.py`; the large kernel

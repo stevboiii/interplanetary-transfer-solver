@@ -1,0 +1,70 @@
+{
+  "revision": "b80f05ecb88674197fffb5c0a9d7e928d44e5573",
+  "files": [
+    {
+      "file": "quadrature/gaussianNodes.txt",
+      "sha256": "EFC979AEDA2E60CC2198B4674807D6BAF82350040275C7ED19A925CB8B1C2308"
+    },
+    {
+      "file": "quadrature/gaussianWeights.txt",
+      "sha256": "39F67BADB1A3AC7D4C38F4B156C3217CB13E81F9478C533DD684E56F88C582E3"
+    },
+    {
+      "file": "station_locations/glo.sit",
+      "sha256": "8B2B4581AFBA85E6BBE963215830EEED7AD845BF7CC2AF01BEAA09A3057E9329"
+    },
+    {
+      "file": "earth_orientation/eopc04_08_IAU2000.62-now.txt",
+      "sha256": "60C35925A5289C618A6054D0A6B2B313AFA4DABEEF08E348A7CAC6A2682E0EA3"
+    },
+    {
+      "file": "earth_orientation/eopc04_14_IAU2000.62-now.txt",
+      "revision": "v2.4",
+      "sha256": "CC838B27572E89FF6D36EE7CBEB6A8F104F1F8E59DDF769E8C93E6515276CD32"
+    },
+    {
+      "file": "earth_orientation/historicalDeltaT.txt",
+      "sha256": "4A2D068DF1CDB5F39AC0E7EFA04AAFEEA5BE585AFD1C9E2E4380CF8872E1F78E"
+    },
+    {
+      "file": "earth_orientation/polarMotionLibrationAmplitudes.txt",
+      "sha256": "09BF92DA2470901A69B3F3E4A17568AB09FBA3DF6021E72323B9C83A933A5FB0"
+    },
+    {
+      "file": "earth_orientation/polarMotionLibrationAmplitudesQuasiDiurnalOnly.txt",
+      "sha256": "F42007FDAF5C1B380D143F63D1141C30426B73C0A93CAF3A629768F0436295BF"
+    },
+    {
+      "file": "earth_orientation/polarMotionLibrationFundamentalArgumentMultipliers.txt",
+      "sha256": "3E1B8E99338E6713A244A1AFC0E821A900BB67B6951FB76A0DF5571B1D2B0206"
+    },
+    {
+      "file": "earth_orientation/polarMotionLibrationFundamentalArgumentMultipliersQuasiDiurnalOnly.txt",
+      "sha256": "F39CC6430BF636BC2DED0FA3E869AA4DE071D8CCE454AEC4B5E76F15D7BC30D3"
+    },
+    {
+      "file": "earth_orientation/polarMotionOceanTidesAmplitudes.txt",
+      "sha256": "47360A8EA9F386AD0CDCCA319DE5E996A397481A259D55FCF5C89924843BA076"
+    },
+    {
+      "file": "earth_orientation/polarMotionOceanTidesFundamentalArgumentMultipliers.txt",
+      "sha256": "EB2AE730AFE18E42B75F201F087057E13A99D632F0217FBEF9D520084AC3C863"
+    },
+    {
+      "file": "earth_orientation/utcLibrationAmplitudes.txt",
+      "sha256": "43E945689AE30F7200D87DF1ADBA1571D912671679ECD06EF27603C147F4BCA7"
+    },
+    {
+      "file": "earth_orientation/utcLibrationFundamentalArgumentMultipliers.txt",
+      "sha256": "901564789B3E7478D856DD9C0F37644D41810E8EF288039B59E7D52BF038C9C5"
+    },
+    {
+      "file": "earth_orientation/utcOceanTidesAmplitudes.txt",
+      "sha256": "E5A638CCDDC614670804EE85D60E3C0A541CE40AD4758A71AF5CE680AA615829"
+    },
+    {
+      "file": "earth_orientation/utcOceanTidesFundamentalArgumentMultipliers.txt",
+      "sha256": "EB2AE730AFE18E42B75F201F087057E13A99D632F0217FBEF9D520084AC3C863"
+    }
+  ]
+}

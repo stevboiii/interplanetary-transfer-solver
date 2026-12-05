@@ -9,9 +9,12 @@ RUN conda env create -f environment.yml
 SHELL ["conda", "run", "-n", "transfer-optimizer", "/bin/bash", "-c"]
 
 COPY scripts/download_kernels.py scripts/download_kernels.py
+COPY scripts/download_tudat_resources.py scripts/download_tudat_resources.py
 COPY kernels/manifest.json kernels/manifest.json
+COPY tudat_resources_manifest.json tudat_resources_manifest.json
 
 RUN python scripts/download_kernels.py
+RUN python scripts/download_tudat_resources.py
 
 COPY . .
 
