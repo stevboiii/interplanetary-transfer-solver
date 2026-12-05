@@ -181,6 +181,11 @@ project to the API's public URL, and set `BACKEND_CORS_ORIGINS` on the backend
 to the Vercel frontend origin. Do not leave the frontend URL at localhost in a
 deployed environment.
 
+The backend Docker image creates its Conda environment from
+`backend/environment.yml`; runtime modules imported by the API, including
+CasADi and SpiceyPy, must be listed there. After changing this file, trigger a
+Railway image rebuild and redeploy.
+
 TudatPy is distributed through the `tudat-team` Conda channel rather than
 the configured PyPI index. Create an environment for independent
 TudatPy-based propagation comparisons and the verification endpoint with:

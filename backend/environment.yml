@@ -7,6 +7,8 @@ channels:
 dependencies:
   - python=3.10
   - tudatpy
+  - casadi
+  - spiceypy
   - fastapi
   - uvicorn
   - numpy
