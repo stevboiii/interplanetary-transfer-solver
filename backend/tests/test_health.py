@@ -17,13 +17,22 @@ def test_health_and_kernels() -> None:
         assert body["kernels"]["frame"] == "J2000"
 
 
-def test_default_cors_allows_localhost_and_loopback_frontends(
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://interplanetary-transfer-solver.vercel.app",
+    ],
+)
+def test_default_cors_allows_local_and_production_frontends(
     monkeypatch: pytest.MonkeyPatch,
+    origin: str,
 ) -> None:
     monkeypatch.delenv("BACKEND_CORS_ORIGINS", raising=False)
     test_app = get_app()
     headers = {
-        "Origin": "http://127.0.0.1:3000",
+        "Origin": origin,
         "Access-Control-Request-Method": "POST",
         "Access-Control-Request-Headers": "content-type",
     }
@@ -32,7 +41,7 @@ def test_default_cors_allows_localhost_and_loopback_frontends(
         response = test_client.options("/optimization/grid/batch", headers=headers)
 
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
+    assert response.headers["access-control-allow-origin"] == origin
 
 
 def test_time_conversion() -> None:

@@ -172,14 +172,18 @@ The frontend requires the separate FastAPI process at `NEXT_PUBLIC_BACKEND_URL`.
 If analysis reports that it cannot reach the API, start the backend using the
 command above, confirm the URL, and check that `BACKEND_CORS_ORIGINS` contains
 the frontend's exact origin. The local default allows both
-`http://localhost:3000` and `http://127.0.0.1:3000`. The grid also requires
-TudatPy for independent verification.
+`http://localhost:3000` and `http://127.0.0.1:3000`, plus the production
+frontend `https://interplanetary-transfer-solver.vercel.app`. The grid also
+requires TudatPy for independent verification.
 
 Hosting the frontend on Vercel does not deploy this API automatically. Deploy
 the Python service separately, set `NEXT_PUBLIC_BACKEND_URL` in the Vercel
 project to the API's public URL, and set `BACKEND_CORS_ORIGINS` on the backend
-to the Vercel frontend origin. Do not leave the frontend URL at localhost in a
-deployed environment.
+to `https://interplanetary-transfer-solver.vercel.app`. Set the Vercel
+`NEXT_PUBLIC_BACKEND_URL` variable to
+`https://interplanetary-transfer-solver-production.up.railway.app`. Do not
+append `:8000` or leave the frontend URL at localhost in a deployed
+environment.
 
 The backend Docker image creates its Conda environment from
 `backend/environment.yml`; runtime modules imported by the API, including

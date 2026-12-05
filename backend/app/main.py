@@ -57,7 +57,10 @@ def get_app() -> FastAPI:
         origin.strip()
         for origin in os.getenv(
             "BACKEND_CORS_ORIGINS",
-            "http://localhost:3000,http://127.0.0.1:3000",
+            (
+                "http://localhost:3000,http://127.0.0.1:3000,"
+                "https://interplanetary-transfer-solver.vercel.app"
+            ),
         ).split(",")
         if origin.strip()
     ]
