@@ -100,6 +100,72 @@ the independent integration samples. The backend must run in an environment
 with TudatPy installed for this endpoint; it returns HTTP 503 when TudatPy is
 unavailable.
 
+## Porkchop grid
+
+`POST /optimization/grid/batch` computes a row-major batch from a fixed
+25 × 25 grid. The request contains a normal `mission` object for
+`/optimization/transfer`, four date-only window endpoints, `batch_offset`,
+and `batch_size` (1–5). Each date window is sampled evenly with both
+endpoints included. Arrival epochs that are not after departure are marked
+infeasible without calling the optimizer.
+
+Example request shape:
+
+```json
+{
+  "mission": {
+    "departure_utc": "2031-01-01T00:00:00Z",
+    "arrival_utc": "2031-06-01T00:00:00Z",
+    "departure_body": "earth",
+    "arrival_body": "mars",
+    "departure_orbit": {
+      "altitude_km": 300,
+      "eccentricity": 0,
+      "inclination_deg": 0,
+      "raan_deg": 0,
+      "argument_of_periapsis_deg": 0,
+      "true_anomaly_deg": 0
+    },
+    "target_orbit": {
+      "altitude_km": 500,
+      "eccentricity": 0,
+      "inclination_deg": 0,
+      "raan_deg": 0,
+      "argument_of_periapsis_deg": 0
+    },
+    "initial_mass_kg": 1000,
+    "dry_mass_kg": 500,
+    "propulsion": {
+      "kind": "constant",
+      "thrust_newtons": 0.5,
+      "specific_impulse_seconds": 3000
+    }
+  },
+  "departure_window_start": "2031-01-01",
+  "departure_window_end": "2031-12-31",
+  "arrival_window_start": "2031-06-01",
+  "arrival_window_end": "2032-12-31",
+  "batch_offset": 0,
+  "batch_size": 1
+}
+```
+
+The service optimizes and independently verifies each feasible point.
+Only successfully verified points include propellant/final-mass values and
+the stored optimization and verification results; other outcomes include
+their status and any available failure reason. The grid endpoint requires
+TudatPy whenever a batch contains an arrival-after-departure point and
+returns HTTP 503 if it is unavailable.
+
+The workspace submits one point per request, updates the 25 × 25 plot as
+responses arrive, and can stop after the in-flight point finishes. Results
+and trajectories are retained in page memory only and are lost on reload.
+Verified cells are selectable to show their stored trajectory without
+re-optimizing. The square porkchop plot is shown beside a solar-system
+trajectory map; the map displays the Sun, barycenter, and eight planets,
+without moons. Its radial √AU display scale is schematic rather than a
+physical distance scale.
+
 ## Local API status
 
 The frontend's API status reflects whether the separate FastAPI process is

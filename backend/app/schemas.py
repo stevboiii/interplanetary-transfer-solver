@@ -1,3 +1,4 @@
+from datetime import date
 from math import hypot, isfinite
 from typing import Annotated, Any, Literal, Union
 
@@ -215,4 +216,22 @@ class TrajectoryVerificationRequest(BaseModel):
         )
         if not all(isfinite(value) for value in settings):
             raise ValueError("Verification settings must be finite")
+        return self
+
+
+class PorkchopGridBatchRequest(BaseModel):
+    mission: TransferOptimizationRequest
+    departure_window_start: date
+    departure_window_end: date
+    arrival_window_start: date
+    arrival_window_end: date
+    batch_offset: int = Field(default=0, ge=0, lt=625)
+    batch_size: int = Field(default=1, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def validate_date_windows(self) -> "PorkchopGridBatchRequest":
+        if self.departure_window_end <= self.departure_window_start:
+            raise ValueError("Departure window end must be after its start")
+        if self.arrival_window_end <= self.arrival_window_start:
+            raise ValueError("Arrival window end must be after its start")
         return self

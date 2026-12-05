@@ -244,6 +244,13 @@ summary:focus-visible {
   border-bottom: 1px solid var(--border);
 }
 
+.mission-inputs {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 .form-section h3 {
   margin: 0 0 10px;
   color: var(--secondary);
@@ -342,6 +349,13 @@ details[open] .summary-chevron {
   font-size: 10px;
 }
 
+.form-error {
+  margin: 9px 0 0;
+  color: #a53d3d;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
 .field-hint {
   grid-column: 1 / -1;
   margin: 0;
@@ -377,6 +391,260 @@ details[open] .summary-chevron {
   margin: 4px 0 0;
   color: var(--secondary);
   font-size: 10px;
+}
+
+.grid-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 15px;
+  border-bottom: 1px solid var(--border);
+  color: var(--secondary);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.grid-progress progress {
+  width: min(320px, 60%);
+  height: 6px;
+  accent-color: var(--accent);
+}
+
+.analysis-visuals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding: 14px;
+}
+
+.visual-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #fcfcfd;
+}
+
+.visual-card-heading {
+  min-height: 48px;
+  padding: 9px 11px 7px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.visual-card-heading h3 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.visual-card-heading p {
+  margin: 4px 0 0;
+  color: var(--secondary);
+  font-size: 9px;
+}
+
+.porkchop-plot,
+.porkchop-chart,
+.trajectory-map {
+  position: relative;
+  width: 100%;
+}
+
+.porkchop-chart,
+.trajectory-map {
+  aspect-ratio: 1;
+  overflow: hidden;
+  background: #fcfcfd;
+}
+
+.porkchop-plot {
+  min-width: 0;
+}
+
+.porkchop-chart svg,
+.trajectory-map svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.porkchop-plot-background {
+  fill: #fff;
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.porkchop-cell {
+  stroke: #fff;
+  stroke-width: 0.45;
+  vector-effect: non-scaling-stroke;
+}
+
+.porkchop-cell[tabindex="0"] {
+  cursor: pointer;
+}
+
+.porkchop-cell[tabindex="0"]:hover,
+.porkchop-cell[tabindex="0"]:focus {
+  stroke: #17191c;
+  stroke-width: 1.5;
+  outline: none;
+}
+
+.porkchop-axis-tick line {
+  stroke: #8d949c;
+  stroke-width: 0.8;
+}
+
+.porkchop-axis-tick text {
+  fill: #656c74;
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.porkchop-axis-label {
+  fill: #535a62;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.porkchop-empty-message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: min(75%, 220px);
+  flex-direction: column;
+  align-items: center;
+  padding: 12px;
+  transform: translate(-50%, -50%);
+  background: #fcfcfdea;
+  text-align: center;
+}
+
+.porkchop-empty-message strong {
+  font-size: 11px;
+}
+
+.porkchop-empty-message span {
+  margin-top: 5px;
+  color: var(--secondary);
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.porkchop-color-scale {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px 8px;
+  color: var(--secondary);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.porkchop-color-gradient {
+  flex: 1;
+  height: 7px;
+  background: linear-gradient(
+    90deg,
+    hsl(210 68% 48%),
+    hsl(35 68% 48%)
+  );
+}
+
+.trajectory-map-background {
+  fill: #fcfcfd;
+}
+
+.map-axis {
+  stroke: #dfe3e7;
+  stroke-width: 0.7;
+  stroke-dasharray: 2 4;
+}
+
+.map-coordinate-label {
+  fill: #747b83;
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.map-orbit {
+  fill: none;
+  stroke: #d7dce1;
+  stroke-width: 0.8;
+  stroke-dasharray: 3 4;
+}
+
+.map-barycenter {
+  fill: #555b62;
+}
+
+.map-label {
+  fill: #616870;
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.map-label-center {
+  font-size: 7px;
+}
+
+.map-body {
+  stroke: #fff;
+  stroke-width: 1;
+}
+
+.map-selected-body-ring {
+  fill: none;
+  stroke: #2f465c;
+  stroke-width: 1;
+}
+
+.map-sun {
+  fill: #efad46;
+  stroke: #b57920;
+  stroke-width: 1;
+}
+
+.map-transfer-path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.map-departure-marker {
+  fill: #fff;
+  stroke: #3e8b61;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.map-arrival-marker {
+  fill: #fff;
+  stroke: #bf5b5b;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.trajectory-map-caption {
+  position: absolute;
+  right: 7px;
+  bottom: 6px;
+  left: 7px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 3px 8px;
+  padding: 5px 6px;
+  background: #ffffffdf;
+  color: var(--secondary);
+  font-size: 8px;
+  line-height: 1.4;
 }
 
 .view-tabs {
@@ -520,6 +788,7 @@ details[open] .summary-chevron {
   display: flex;
   min-height: 35px;
   align-items: center;
+  flex-wrap: wrap;
   gap: 18px;
   padding: 0 15px;
   border-top: 1px solid var(--border);
@@ -546,6 +815,25 @@ details[open] .summary-chevron {
 .legend-orbit {
   border-color: #999fa6;
   border-top-style: dashed;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border: 1px solid #fff;
+}
+
+.legend-verified {
+  background: #397fbd;
+}
+
+.legend-infeasible {
+  background: #d9dde2;
+}
+
+.legend-failed {
+  background: #cf6666;
 }
 
 .visual-footer .muted-label {
@@ -720,6 +1008,12 @@ details[open] .summary-chevron {
   .plot-area,
   .empty-visual {
     min-height: 330px;
+  }
+
+  .analysis-visuals {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
   }
 
   .porkchop-empty {

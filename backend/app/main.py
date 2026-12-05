@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
 from app.optimization import TransferOptimizer
+from app.optimization_grid import PorkchopGridService
 from app.orbits import OrbitElements, OrbitService
 from app.propagation import CartesianState, CoastPropagator
 from app.propulsion import (
@@ -26,6 +27,7 @@ from app.schemas import (
     EphemerisStateRequest,
     OrbitReconstructionRequest,
     OrbitResolutionRequest,
+    PorkchopGridBatchRequest,
     TimeConversionRequest,
     TransferOptimizationRequest,
     TrajectoryVerificationRequest,
@@ -40,6 +42,7 @@ orbits = OrbitService(ephemeris)
 propagator = CoastPropagator(ephemeris)
 transfer_optimizer = TransferOptimizer(ephemeris, orbits)
 trajectory_verifier = TrajectoryVerifier(ephemeris, transfer_optimizer)
+porkchop_grid = PorkchopGridService(transfer_optimizer, trajectory_verifier)
 
 
 def get_app() -> FastAPI:
@@ -271,6 +274,21 @@ def get_app() -> FastAPI:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except (ValueError, TypeError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.post("/optimization/grid/batch")
+    async def optimize_grid_batch(
+        request: PorkchopGridBatchRequest,
+    ) -> dict[str, Any]:
+        try:
+            return porkchop_grid.run_batch(request)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except ImportError as exc:
+            return JSONResponse(status_code=503, content={"detail": str(exc)})
         except RuntimeError as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
 

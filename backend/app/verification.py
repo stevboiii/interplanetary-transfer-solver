@@ -22,6 +22,16 @@ class TrajectoryVerifier:
         self.ephemeris = ephemeris
         self.optimizer = optimizer
 
+    @staticmethod
+    def ensure_tudat_available() -> None:
+        for module_name in (
+            "tudatpy.dynamics.environment_setup",
+            "tudatpy.dynamics.propagation_setup",
+            "tudatpy.dynamics.simulator",
+            "tudatpy.interface.spice",
+        ):
+            importlib.import_module(module_name)
+
     def verify(self, request: TrajectoryVerificationRequest) -> dict[str, Any]:
         result = request.optimization_result
         optimization_status = result.get(
@@ -434,6 +444,7 @@ class TrajectoryVerifier:
         mass_at: Callable[[float], float],
         step_seconds: float,
     ) -> tuple[np.ndarray, np.ndarray]:
+        self.ensure_tudat_available()
         environment_setup = importlib.import_module(
             "tudatpy.dynamics.environment_setup"
         )

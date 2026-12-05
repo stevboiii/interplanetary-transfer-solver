@@ -1,7 +1,17 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, type FormEvent } from "react";
+import { getBackendBaseUrl } from "@/lib/backend";
 import { BackendStatus } from "./backend-status";
+import { PorkchopPlot } from "./porkchop-plot";
+import { TrajectoryMap } from "./trajectory-map";
+import type {
+  GridPointStatus,
+  PorkchopBatchResult,
+  PorkchopGridCell,
+  StoredOptimizationResult,
+  TrajectorySample,
+} from "./porkchop-types";
 
 const bodies = [
   "Mercury",
@@ -14,36 +24,304 @@ const bodies = [
   "Uranus",
   "Neptune",
 ];
-
-type ViewMode = "trajectory" | "porkchop";
+const gridSize = 25;
+const totalGridPoints = gridSize * gridSize;
 
 function Field({
   label,
   value,
   unit,
+  name,
   type = "number",
+  min,
+  step,
+  required = true,
 }: {
   label: string;
   value: string;
   unit?: string;
+  name: string;
   type?: string;
+  min?: string;
+  step?: string;
+  required?: boolean;
 }) {
   return (
     <label className="field">
       <span>{label}</span>
       <span className="field-input-wrap">
-        <input type={type} defaultValue={value} />
+        <input
+          name={name}
+          type={type}
+          defaultValue={value}
+          min={min}
+          step={step}
+          required={required}
+        />
         {unit && <span className="field-unit">{unit}</span>}
       </span>
     </label>
   );
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function readNumber(value: unknown, label: string) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`The grid response contains an invalid ${label}.`);
+  }
+  return value;
+}
+
+function readString(value: unknown, label: string) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`The grid response is missing ${label}.`);
+  }
+  return value;
+}
+
+function readVector(value: unknown, label: string) {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 3 ||
+    !value.every(
+      (coordinate) => typeof coordinate === "number" && Number.isFinite(coordinate),
+    )
+  ) {
+    throw new Error(`The grid response contains an invalid ${label}.`);
+  }
+  return value;
+}
+
+function parseTrajectorySample(value: unknown): TrajectorySample {
+  if (!isRecord(value)) {
+    throw new Error("The grid response contains an invalid trajectory sample.");
+  }
+  return {
+    elapsed_seconds: readNumber(value.elapsed_seconds, "trajectory time"),
+    position_km: readVector(value.position_km, "trajectory position"),
+    velocity_km_s: readVector(value.velocity_km_s, "trajectory velocity"),
+    mass_kg: readNumber(value.mass_kg, "trajectory mass"),
+  };
+}
+
+function parseOptimizationResult(value: unknown): StoredOptimizationResult {
+  if (!isRecord(value) || !isRecord(value.metrics)) {
+    throw new Error("The verified grid point is missing its stored solution.");
+  }
+  if (!Array.isArray(value.trajectory)) {
+    throw new Error("The stored solution is missing its trajectory.");
+  }
+  return {
+    departure_body: readString(value.departure_body, "departure body"),
+    arrival_body: readString(value.arrival_body, "arrival body"),
+    departure_utc: readString(value.departure_utc, "departure epoch"),
+    arrival_utc: readString(value.arrival_utc, "arrival epoch"),
+    trajectory: value.trajectory.map(parseTrajectorySample),
+    control_history: Array.isArray(value.control_history)
+      ? value.control_history.filter(isRecord)
+      : [],
+    metrics: {
+      initial_mass_kg: readNumber(value.metrics.initial_mass_kg, "initial mass"),
+      dry_mass_kg: readNumber(value.metrics.dry_mass_kg, "dry mass"),
+      final_mass_kg: readNumber(value.metrics.final_mass_kg, "final mass"),
+      propellant_consumed_kg: readNumber(
+        value.metrics.propellant_consumed_kg,
+        "propellant consumption",
+      ),
+    },
+  };
+}
+
+function parseGridBatch(value: unknown): PorkchopBatchResult {
+  if (!isRecord(value) || !Array.isArray(value.points)) {
+    throw new Error("The backend returned an invalid grid batch.");
+  }
+  const allowedStatuses: GridPointStatus[] = ["verified", "infeasible", "failed"];
+  const points = value.points.map((entry) => {
+    if (!isRecord(entry) || !allowedStatuses.includes(entry.status as GridPointStatus)) {
+      throw new Error("The grid batch contains an unknown point status.");
+    }
+    if (typeof entry.feasible !== "boolean") {
+      throw new Error("The grid batch contains an invalid feasibility result.");
+    }
+    const status = entry.status as PorkchopBatchResult["points"][number]["status"];
+    const optimizationStatus = readString(
+      entry.optimization_status,
+      "optimization status",
+    );
+    const verificationStatus = readString(
+      entry.verification_status,
+      "verification status",
+    );
+    const optimizationResult =
+      entry.optimization_result === undefined
+        ? undefined
+        : parseOptimizationResult(entry.optimization_result);
+    const propellant =
+      entry.propellant_consumed_kg === undefined
+        ? undefined
+        : readNumber(entry.propellant_consumed_kg, "propellant consumption");
+    const finalMass =
+      entry.final_mass_kg === undefined
+        ? undefined
+        : readNumber(entry.final_mass_kg, "final mass");
+    if (
+      status === "verified" &&
+      (!entry.feasible ||
+        verificationStatus !== "verified" ||
+        !optimizationResult ||
+        propellant === undefined ||
+        finalMass === undefined)
+    ) {
+      throw new Error("A verified grid point is missing its verified result metrics.");
+    }
+    if (
+      status !== "verified" &&
+      (propellant !== undefined || finalMass !== undefined)
+    ) {
+      throw new Error("An unverified grid point cannot include mass metrics.");
+    }
+    return {
+      flat_index: readNumber(entry.flat_index, "point index"),
+      departure_index: readNumber(entry.departure_index, "departure index"),
+      arrival_index: readNumber(entry.arrival_index, "arrival index"),
+      departure_utc: readString(entry.departure_utc, "departure epoch"),
+      arrival_utc: readString(entry.arrival_utc, "arrival epoch"),
+      status,
+      optimization_status: optimizationStatus,
+      verification_status: verificationStatus,
+      feasible: entry.feasible,
+      ...(finalMass !== undefined ? { final_mass_kg: finalMass } : {}),
+      ...(propellant !== undefined
+        ? { propellant_consumed_kg: propellant }
+        : {}),
+      ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}),
+      ...(isRecord(entry.solver_diagnostics)
+        ? { solver_diagnostics: entry.solver_diagnostics }
+        : {}),
+      ...(optimizationResult ? { optimization_result: optimizationResult } : {}),
+      ...(isRecord(entry.verification_result)
+        ? { verification_result: entry.verification_result }
+        : {}),
+    };
+  });
+  if (
+    value.grid_size !== gridSize ||
+    value.total_points !== totalGridPoints ||
+    typeof value.batch_offset !== "number" ||
+    typeof value.next_offset !== "number" ||
+    typeof value.complete !== "boolean"
+  ) {
+    throw new Error("The backend returned inconsistent grid dimensions.");
+  }
+  return {
+    grid_size: value.grid_size,
+    total_points: value.total_points,
+    batch_offset: value.batch_offset,
+    next_offset: value.next_offset,
+    complete: value.complete,
+    points,
+  };
+}
+
+function sampleEpoch(start: string, end: string, index: number) {
+  const startSeconds = Date.parse(`${start}T00:00:00Z`) / 1000;
+  const endSeconds = Date.parse(`${end}T00:00:00Z`) / 1000;
+  const seconds = Math.round(
+    startSeconds + ((endSeconds - startSeconds) * index) / (gridSize - 1),
+  );
+  return new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
+}
+
+function createPendingGrid(
+  departureStart: string,
+  departureEnd: string,
+  arrivalStart: string,
+  arrivalEnd: string,
+): PorkchopGridCell[] {
+  return Array.from({ length: totalGridPoints }, (_, flatIndex) => {
+    const departureIndex = Math.floor(flatIndex / gridSize);
+    const arrivalIndex = flatIndex % gridSize;
+    return {
+      flatIndex,
+      departureIndex,
+      arrivalIndex,
+      departureUtc: sampleEpoch(
+        departureStart,
+        departureEnd,
+        departureIndex,
+      ),
+      arrivalUtc: sampleEpoch(arrivalStart, arrivalEnd, arrivalIndex),
+      status: "pending" as const,
+      optimizationStatus: "pending",
+      verificationStatus: "pending",
+      feasible: false,
+    };
+  });
+}
+
+function mapGridPoint(
+  point: PorkchopBatchResult["points"][number],
+): PorkchopGridCell {
+  return {
+    flatIndex: point.flat_index,
+    departureIndex: point.departure_index,
+    arrivalIndex: point.arrival_index,
+    departureUtc: point.departure_utc,
+    arrivalUtc: point.arrival_utc,
+    status: point.status,
+    optimizationStatus: point.optimization_status,
+    verificationStatus: point.verification_status,
+    feasible: point.feasible,
+    ...(point.final_mass_kg !== undefined
+      ? { finalMassKg: point.final_mass_kg }
+      : {}),
+    ...(point.propellant_consumed_kg !== undefined
+      ? { propellantConsumedKg: point.propellant_consumed_kg }
+      : {}),
+    ...(point.reason ? { reason: point.reason } : {}),
+    ...(point.solver_diagnostics
+      ? { solverDiagnostics: point.solver_diagnostics }
+      : {}),
+    ...(point.optimization_result
+      ? { optimizationResult: point.optimization_result }
+      : {}),
+    ...(point.verification_result
+      ? { verificationResult: point.verification_result }
+      : {}),
+  };
+}
+
+async function responseError(response: Response) {
+  const body = await response.text();
+  if (!body) return `Backend request failed (HTTP ${response.status}).`;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (isRecord(parsed) && typeof parsed.detail === "string") {
+      return parsed.detail;
+    }
+  } catch {
+    return body;
+  }
+  return body;
+}
+
 export function SimulatorWorkspace() {
   const [departureBody, setDepartureBody] = useState("Earth");
   const [arrivalBody, setArrivalBody] = useState("Mars");
-  const [view, setView] = useState<ViewMode>("trajectory");
   const [notice, setNotice] = useState("");
+  const [gridError, setGridError] = useState("");
+  const [cells, setCells] = useState<PorkchopGridCell[]>([]);
+  const [selectedPoint, setSelectedPoint] = useState<PorkchopGridCell | null>(
+    null,
+  );
+  const [gridRunning, setGridRunning] = useState(false);
+  const [stopPending, setStopPending] = useState(false);
+  const [completedPoints, setCompletedPoints] = useState(0);
+  const stopRequested = useRef(false);
 
   function updateDeparture(body: string) {
     setDepartureBody(body);
@@ -64,6 +342,215 @@ export function SimulatorWorkspace() {
       setNotice("");
     }
   }
+
+  async function runAnalysis(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const readFormString = (name: string) => {
+      const value = formData.get(name);
+      if (typeof value !== "string" || value.length === 0) {
+        throw new Error(`Enter a value for ${name}.`);
+      }
+      return value;
+    };
+    const readFormNumber = (name: string) => {
+      const value = Number(readFormString(name));
+      if (!Number.isFinite(value)) {
+        throw new Error(`Enter a finite number for ${name}.`);
+      }
+      return value;
+    };
+
+    let requestBody: Record<string, unknown>;
+    let pendingCells: ReturnType<typeof createPendingGrid>;
+    try {
+      const departureStart = readFormString("departureWindowStart");
+      const departureEnd = readFormString("departureWindowEnd");
+      const arrivalStart = readFormString("arrivalWindowStart");
+      const arrivalEnd = readFormString("arrivalWindowEnd");
+      if (departureEnd <= departureStart || arrivalEnd <= arrivalStart) {
+        throw new Error("Each date window must end after it starts.");
+      }
+      const initialMass = readFormNumber("initialMass");
+      const dryMass = readFormNumber("dryMass");
+      if (initialMass < dryMass) {
+        throw new Error("Initial wet mass cannot be below dry mass.");
+      }
+
+      requestBody = {
+        mission: {
+          departure_utc: `${departureStart}T00:00:00Z`,
+          arrival_utc: `${arrivalStart}T00:00:00Z`,
+          departure_body: departureBody.toLowerCase(),
+          arrival_body: arrivalBody.toLowerCase(),
+          departure_orbit: {
+            altitude_km: readFormNumber("departureAltitude"),
+            eccentricity: readFormNumber("departureEccentricity"),
+            inclination_deg: readFormNumber("departureInclination"),
+            raan_deg: readFormNumber("departureRaan"),
+            argument_of_periapsis_deg: readFormNumber(
+              "departureArgumentOfPeriapsis",
+            ),
+            true_anomaly_deg: readFormNumber("departureTrueAnomaly"),
+          },
+          target_orbit: {
+            altitude_km: readFormNumber("targetAltitude"),
+            eccentricity: readFormNumber("targetEccentricity"),
+            inclination_deg: readFormNumber("targetInclination"),
+            raan_deg: readFormNumber("targetRaan"),
+            argument_of_periapsis_deg: readFormNumber(
+              "targetArgumentOfPeriapsis",
+            ),
+          },
+          initial_mass_kg: initialMass,
+          dry_mass_kg: dryMass,
+          propulsion: {
+            kind: "constant",
+            thrust_newtons: readFormNumber("thrust"),
+            specific_impulse_seconds: readFormNumber("specificImpulse"),
+          },
+          force_bodies: [
+            "sun",
+            "mercury",
+            "venus",
+            "earth",
+            "moon",
+            "mars",
+            "jupiter",
+            "saturn",
+            "uranus",
+            "neptune",
+          ],
+        },
+        departure_window_start: departureStart,
+        departure_window_end: departureEnd,
+        arrival_window_start: arrivalStart,
+        arrival_window_end: arrivalEnd,
+        batch_offset: 0,
+        batch_size: 1,
+      };
+      pendingCells = createPendingGrid(
+        departureStart,
+        departureEnd,
+        arrivalStart,
+        arrivalEnd,
+      );
+    } catch (error) {
+      setGridError(
+        error instanceof Error ? error.message : "Invalid mission configuration.",
+      );
+      return;
+    }
+
+    stopRequested.current = false;
+    setStopPending(false);
+    setGridRunning(true);
+    setGridError("");
+    setNotice("");
+    setSelectedPoint(null);
+    setCompletedPoints(0);
+    setCells(pendingCells);
+    const backendUrl = getBackendBaseUrl();
+
+    try {
+      for (let offset = 0; offset < totalGridPoints; offset += 1) {
+        if (stopRequested.current) break;
+        const runningCells = pendingCells.map((cell) =>
+          cell.flatIndex === offset ? { ...cell, status: "running" as const } : cell,
+        );
+        pendingCells = runningCells;
+        setCells(runningCells);
+
+        const response = await fetch(`${backendUrl}/optimization/grid/batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...requestBody,
+            batch_offset: offset,
+          }),
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        const batch = parseGridBatch(await response.json());
+        if (
+          batch.batch_offset !== offset ||
+          batch.next_offset !== offset + 1 ||
+          batch.points.length !== 1 ||
+          batch.points[0].flat_index !== offset
+        ) {
+          throw new Error("The backend returned an unexpected grid batch.");
+        }
+        const resultCell = mapGridPoint(batch.points[0]);
+        pendingCells = pendingCells.map((cell) =>
+          cell.flatIndex === offset ? resultCell : cell,
+        );
+        setCells(pendingCells);
+        setCompletedPoints(offset + 1);
+      }
+      if (stopRequested.current) {
+        const stoppedAfter = pendingCells.filter(
+          (cell) => cell.status !== "pending" && cell.status !== "running",
+        ).length;
+        setNotice(
+          `Analysis paused after ${stoppedAfter} of ${totalGridPoints} points. Completed results remain available.`,
+        );
+      }
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error
+          ? error.message
+          : "The grid analysis request failed.";
+      const runningPoint = pendingCells.find(
+        (cell) => cell.status === "running",
+      );
+      if (runningPoint) {
+        pendingCells = pendingCells.map((cell) =>
+          cell.flatIndex === runningPoint.flatIndex
+            ? {
+                ...cell,
+                status: "failed",
+                optimizationStatus: "request_failed",
+                verificationStatus: "not_performed",
+                feasible: false,
+                reason: errorMessage,
+              }
+            : cell,
+        );
+        setCells(pendingCells);
+        setCompletedPoints(
+          pendingCells.filter(
+            (cell) => cell.status !== "pending" && cell.status !== "running",
+          ).length,
+        );
+      }
+      setGridError(errorMessage);
+    } finally {
+      setGridRunning(false);
+      setStopPending(false);
+    }
+  }
+
+  const verifiedCount = cells.filter((cell) => cell.status === "verified").length;
+  const selectedSolution = selectedPoint?.optimizationResult;
+  const flightDays =
+    selectedPoint && selectedSolution
+      ? (Date.parse(selectedPoint.arrivalUtc) -
+          Date.parse(selectedPoint.departureUtc)) /
+        86400000
+      : undefined;
+  const statusLabel = gridRunning
+    ? "RUNNING"
+    : gridError
+      ? "ERROR"
+      : completedPoints === totalGridPoints
+        ? "COMPLETE"
+        : completedPoints > 0
+          ? "PAUSED"
+          : cells.length > 0
+            ? "READY"
+            : "NOT RUN";
 
   return (
     <main className="simulator">
@@ -87,21 +574,49 @@ export function SimulatorWorkspace() {
           <h1>Transfer design</h1>
         </div>
         <div className="workspace-actions">
-          <button className="button button-secondary" type="button" disabled title="Mission import/export is planned for a later milestone">
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled
+            title="Mission import/export is planned for a later milestone"
+          >
             Import / Export
           </button>
-          <button className="button button-primary" type="button" disabled title="Trajectory optimization is planned for a later milestone">
-            Run analysis
-          </button>
+          {gridRunning ? (
+            <button
+              className="button button-secondary"
+              type="button"
+              onClick={() => {
+                stopRequested.current = true;
+                setStopPending(true);
+              }}
+            >
+              Stop after current point
+            </button>
+          ) : (
+            <button
+              className="button button-primary"
+              type="submit"
+              form="mission-form"
+            >
+              Run 25 × 25 analysis
+            </button>
+          )}
         </div>
       </div>
 
       <div className="workspace-grid">
-        <aside className="config-panel" id="mission" aria-label="Mission configuration">
+        <form
+          id="mission-form"
+          className="config-panel"
+          aria-label="Mission configuration"
+          onSubmit={runAnalysis}
+        >
           <div className="panel-title-row">
             <h2>Mission configuration</h2>
             <span className="step-index">01</span>
           </div>
+          <fieldset className="mission-inputs" disabled={gridRunning}>
           <div className="form-section">
             <h3>Transfer</h3>
             <div className="form-grid">
@@ -131,12 +646,33 @@ export function SimulatorWorkspace() {
                   ))}
                 </select>
               </label>
-              <Field label="Departure window start" type="date" value="2031-01-01" />
-              <Field label="Departure window end" type="date" value="2031-12-31" />
-              <Field label="Arrival window start" type="date" value="2031-06-01" />
-              <Field label="Arrival window end" type="date" value="2032-12-31" />
+              <Field
+                label="Departure window start"
+                name="departureWindowStart"
+                type="date"
+                value="2031-01-01"
+              />
+              <Field
+                label="Departure window end"
+                name="departureWindowEnd"
+                type="date"
+                value="2031-12-31"
+              />
+              <Field
+                label="Arrival window start"
+                name="arrivalWindowStart"
+                type="date"
+                value="2031-06-01"
+              />
+              <Field
+                label="Arrival window end"
+                name="arrivalWindowEnd"
+                type="date"
+                value="2032-12-31"
+              />
             </div>
             {notice && <p className="form-notice" role="status">{notice}</p>}
+            {gridError && <p className="form-error" role="alert">{gridError}</p>}
           </div>
 
           <details className="form-section" open>
@@ -145,12 +681,24 @@ export function SimulatorWorkspace() {
               <span className="summary-chevron" aria-hidden="true" />
             </summary>
             <div className="form-grid orbit-fields">
-              <Field label="Altitude" value="300" unit="km" />
-              <Field label="Eccentricity" value="0" />
-              <Field label="Inclination" value="0" unit="deg" />
-              <Field label="RAAN" value="0" unit="deg" />
-              <Field label="Argument of periapsis" value="0" unit="deg" />
-              <Field label="Initial true anomaly" value="0" unit="deg" />
+              <Field label="Altitude" name="departureAltitude" value="300" unit="km" min="0" />
+              <Field label="Eccentricity" name="departureEccentricity" value="0" min="0" step="any" />
+              <Field label="Inclination" name="departureInclination" value="0" unit="deg" step="any" />
+              <Field label="RAAN" name="departureRaan" value="0" unit="deg" step="any" />
+              <Field
+                label="Argument of periapsis"
+                name="departureArgumentOfPeriapsis"
+                value="0"
+                unit="deg"
+                step="any"
+              />
+              <Field
+                label="Initial true anomaly"
+                name="departureTrueAnomaly"
+                value="0"
+                unit="deg"
+                step="any"
+              />
             </div>
           </details>
 
@@ -160,11 +708,17 @@ export function SimulatorWorkspace() {
               <span className="summary-chevron" aria-hidden="true" />
             </summary>
             <div className="form-grid orbit-fields">
-              <Field label="Altitude" value="500" unit="km" />
-              <Field label="Eccentricity" value="0" />
-              <Field label="Inclination" value="0" unit="deg" />
-              <Field label="RAAN" value="0" unit="deg" />
-              <Field label="Argument of periapsis" value="0" unit="deg" />
+              <Field label="Altitude" name="targetAltitude" value="500" unit="km" min="0" />
+              <Field label="Eccentricity" name="targetEccentricity" value="0" min="0" step="any" />
+              <Field label="Inclination" name="targetInclination" value="0" unit="deg" step="any" />
+              <Field label="RAAN" name="targetRaan" value="0" unit="deg" step="any" />
+              <Field
+                label="Argument of periapsis"
+                name="targetArgumentOfPeriapsis"
+                value="0"
+                unit="deg"
+                step="any"
+              />
               <p className="field-hint">Arrival phase is selected by the optimizer.</p>
             </div>
           </details>
@@ -175,109 +729,116 @@ export function SimulatorWorkspace() {
               <span className="summary-chevron" aria-hidden="true" />
             </summary>
             <div className="form-grid orbit-fields">
-              <Field label="Initial wet mass" value="1000" unit="kg" />
-              <Field label="Dry mass" value="500" unit="kg" />
-              <Field label="Thrust" value="0.5" unit="N" />
-              <Field label="Specific impulse" value="3000" unit="s" />
+              <Field label="Initial wet mass" name="initialMass" value="1000" unit="kg" min="0" step="any" />
+              <Field label="Dry mass" name="dryMass" value="500" unit="kg" min="0" step="any" />
+              <Field label="Thrust" name="thrust" value="0.5" unit="N" min="0" step="any" />
+              <Field label="Specific impulse" name="specificImpulse" value="3000" unit="s" min="0" step="any" />
             </div>
           </details>
+          </fieldset>
           <div className="panel-footer">
-            Inputs are local only · no analysis run
+            Results remain in page memory only · no persistent storage
           </div>
-        </aside>
+        </form>
 
         <section className="analysis-column" id="trajectory">
           <div className="visual-panel">
             <div className="visual-header">
               <div>
-                <h2>Trajectory view</h2>
-                <p>Solar-system overview · inertial J2000</p>
+                <h2>Transfer analysis</h2>
+                <p>
+                  {gridRunning
+                    ? `Computing ${completedPoints} of ${totalGridPoints} grid points`
+                    : `${verifiedCount} verified solutions · select a verified plot cell to inspect`}
+                </p>
               </div>
-              <div className="view-tabs" role="tablist" aria-label="Analysis view">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={view === "trajectory"}
-                  className={view === "trajectory" ? "view-tab active" : "view-tab"}
-                  onClick={() => setView("trajectory")}
-                >
-                  Trajectory
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={view === "porkchop"}
-                  className={view === "porkchop" ? "view-tab active" : "view-tab"}
-                  onClick={() => setView("porkchop")}
-                >
-                  Porkchop
-                </button>
-              </div>
+              <span className="result-status">{statusLabel}</span>
             </div>
-            <div className="plot-area">
-              {view === "trajectory" ? (
-                <div className="empty-visual">
-                  <div className="coordinate-label coordinate-x">X · AU</div>
-                  <div className="coordinate-label coordinate-y">Y · AU</div>
-                  <svg
-                    className="coordinate-grid"
-                    viewBox="0 0 760 440"
-                    role="img"
-                    aria-label="Empty trajectory plotting area with coordinate axes"
-                  >
-                    <line x1="52" y1="220" x2="720" y2="220" />
-                    <line x1="386" y1="28" x2="386" y2="412" />
-                    <line className="axis-tick" x1="219" y1="215" x2="219" y2="225" />
-                    <line className="axis-tick" x1="553" y1="215" x2="553" y2="225" />
-                    <line className="axis-tick" x1="381" y1="124" x2="391" y2="124" />
-                    <line className="axis-tick" x1="381" y1="316" x2="391" y2="316" />
-                    <text x="390" y="214">0</text>
-                  </svg>
-                  <div className="empty-message">
-                    <div className="empty-mark" aria-hidden="true">∅</div>
-                    <strong>No trajectory computed</strong>
-                    <span>Configure a mission, then run an analysis when optimization is available.</span>
-                  </div>
-                  <div className="plot-scale">Schematic frame · no ephemeris data displayed</div>
+            {(gridRunning || completedPoints > 0) && (
+              <div className="grid-progress" aria-live="polite">
+                <progress value={completedPoints} max={totalGridPoints} />
+                <span>
+                  {completedPoints} / {totalGridPoints}
+                  {stopPending ? " · stopping after this point" : ""}
+                </span>
+              </div>
+            )}
+            <div className="analysis-visuals">
+              <section className="visual-card" aria-labelledby="porkchop-title">
+                <div className="visual-card-heading">
+                  <h3 id="porkchop-title">Propellant porkchop</h3>
+                  <p>Verified propellant consumption · kg</p>
                 </div>
-              ) : (
-                <div className="empty-visual porkchop-empty">
-                  <div className="coordinate-label coordinate-x">DEPARTURE DATE</div>
-                  <div className="coordinate-label coordinate-y">ARRIVAL DATE</div>
-                  <div className="porkchop-grid" aria-hidden="true">
-                    {Array.from({ length: 10 }, (_, index) => (
-                      <span key={index} />
-                    ))}
-                  </div>
-                  <div className="empty-message">
-                    <div className="empty-mark" aria-hidden="true">∅</div>
-                    <strong>No porkchop data</strong>
-                    <span>The plot will show verified propellant consumption after grid analysis.</span>
-                  </div>
-                  <div className="plot-scale">Color scale · propellant consumed (kg)</div>
+                <PorkchopPlot
+                  cells={cells}
+                  onSelect={(point) => setSelectedPoint(point)}
+                />
+              </section>
+              <section className="visual-card" aria-labelledby="map-title">
+                <div className="visual-card-heading">
+                  <h3 id="map-title">Trajectory map</h3>
+                  <p>Sun · SSB · Mercury through Neptune</p>
                 </div>
-              )}
+                <TrajectoryMap selectedPoint={selectedPoint} />
+              </section>
             </div>
             <div className="visual-footer">
-              <span><i className="legend-line legend-transfer" /> Transfer path</span>
-              <span><i className="legend-line legend-orbit" /> Orbit</span>
-              <span className="muted-label">No solution selected</span>
+              <span><i className="legend-swatch legend-verified" /> Verified</span>
+              <span><i className="legend-swatch legend-infeasible" /> Infeasible</span>
+              <span><i className="legend-swatch legend-failed" /> Failed / unverified</span>
+              <span className="muted-label">
+                {selectedPoint
+                  ? `${selectedPoint.departureUtc.slice(0, 10)} → ${selectedPoint.arrivalUtc.slice(0, 10)}`
+                  : "No solution selected"}
+              </span>
             </div>
           </div>
 
           <div className="results-panel">
             <div className="results-heading">
               <div>
-                <h2>Trajectory results</h2>
-                <p>Numerical output is populated after a verified solution.</p>
+                <h2>Selected trajectory</h2>
+                <p>
+                  {selectedSolution
+                    ? `${selectedSolution.departure_body} → ${selectedSolution.arrival_body} · stored verified grid solution`
+                    : "Select a verified porkchop cell to inspect its stored solution."}
+                </p>
               </div>
-              <span className="result-status">NOT RUN</span>
+              <span className="result-status">
+                {selectedPoint?.verificationStatus.toUpperCase() ?? "NOT SELECTED"}
+              </span>
             </div>
             <div className="metrics-grid">
-              <div className="metric"><span>Time of flight</span><strong>—</strong><small>days</small></div>
-              <div className="metric"><span>Propellant consumed</span><strong>—</strong><small>kg</small></div>
-              <div className="metric"><span>Arrival mass</span><strong>—</strong><small>kg</small></div>
-              <div className="metric"><span>Verification</span><strong className="metric-pending">Pending</strong><small>independent propagation</small></div>
+              <div className="metric">
+                <span>Time of flight</span>
+                <strong>{flightDays !== undefined ? flightDays.toFixed(1) : "—"}</strong>
+                <small>days</small>
+              </div>
+              <div className="metric">
+                <span>Propellant consumed</span>
+                <strong>
+                  {selectedPoint?.propellantConsumedKg !== undefined
+                    ? selectedPoint.propellantConsumedKg.toFixed(2)
+                    : "—"}
+                </strong>
+                <small>kg · independently verified only</small>
+              </div>
+              <div className="metric">
+                <span>Arrival mass</span>
+                <strong>
+                  {selectedPoint?.finalMassKg !== undefined
+                    ? selectedPoint.finalMassKg.toFixed(2)
+                    : "—"}
+                </strong>
+                <small>kg</small>
+              </div>
+              <div className="metric">
+                <span>Verification</span>
+                <strong className="metric-pending">
+                  {selectedPoint?.verificationStatus ?? "Pending"}
+                </strong>
+                <small>independent propagation</small>
+              </div>
             </div>
           </div>
         </section>

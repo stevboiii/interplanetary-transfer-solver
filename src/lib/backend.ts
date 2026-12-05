@@ -8,10 +8,15 @@ export type BackendHealth = {
   solvers: Record<string, boolean>;
 };
 
-export async function getBackendHealth(timeoutMs = 3000): Promise<BackendHealth> {
-  const baseUrl =
+export function getBackendBaseUrl() {
+  return (
     process.env.NEXT_PUBLIC_BACKEND_URL?.replace(/\/$/, "") ??
-    "http://localhost:8000";
+    "http://localhost:8000"
+  );
+}
+
+export async function getBackendHealth(timeoutMs = 3000): Promise<BackendHealth> {
+  const baseUrl = getBackendBaseUrl();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
