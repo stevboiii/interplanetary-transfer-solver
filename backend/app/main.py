@@ -28,8 +28,10 @@ from app.schemas import (
     OrbitResolutionRequest,
     TimeConversionRequest,
     TransferOptimizationRequest,
+    TrajectoryVerificationRequest,
     VariablePropulsionRequest,
 )
+from app.verification import TrajectoryVerifier
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +39,7 @@ ephemeris = EphemerisService(BACKEND_ROOT / "kernels")
 orbits = OrbitService(ephemeris)
 propagator = CoastPropagator(ephemeris)
 transfer_optimizer = TransferOptimizer(ephemeris, orbits)
+trajectory_verifier = TrajectoryVerifier(ephemeris, transfer_optimizer)
 
 
 def get_app() -> FastAPI:
@@ -268,6 +271,21 @@ def get_app() -> FastAPI:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except (ValueError, TypeError) as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except RuntimeError as exc:
+            return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.post("/verification/trajectory")
+    async def verify_trajectory(
+        request: TrajectoryVerificationRequest,
+    ) -> dict[str, Any]:
+        try:
+            return trajectory_verifier.verify(request)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except ImportError as exc:
+            return JSONResponse(status_code=503, content={"detail": str(exc)})
         except RuntimeError as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
 

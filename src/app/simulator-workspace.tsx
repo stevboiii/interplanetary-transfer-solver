@@ -69,13 +69,7 @@ export function SimulatorWorkspace() {
     <main className="simulator">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            ITS
-          </div>
-          <div>
-            <div className="brand-name">Interplanetary Transfer Solver</div>
-            <div className="brand-caption">MISSION DESIGN · FINITE THRUST</div>
-          </div>
+          <div className="brand-name">Interplanetary Transfer Solver</div>
         </div>
         <nav className="topnav" aria-label="Primary">
           <a className="nav-active" href="#mission">
@@ -188,7 +182,6 @@ export function SimulatorWorkspace() {
             </div>
           </details>
           <div className="panel-footer">
-            <span className="status-dot status-dot-muted" />
             Inputs are local only · no analysis run
           </div>
         </aside>

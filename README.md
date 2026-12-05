@@ -76,8 +76,29 @@ categorical engine modes.
 
 Results report solver termination, convergence, constraint feasibility,
 final mass, propellant consumed, selected arrival phase, sampled path
-clearances, and trajectory controls. `verification_status` remains
-`not_performed`; independent propagation verification is a later milestone.
+clearances, and trajectory controls. Optimization and independent
+verification are separate operations: the optimization response starts with
+`verification_status: "not_performed"`.
+
+`POST /verification/trajectory` accepts the original `optimization_request`
+and its `optimization_result`. It reconstructs the transfer and propulsion
+model, validates the piecewise controls, then independently propagates the
+spacecraft with TudatPy using the DE440 ephemeris and the same point-mass
+gravity model, J2000 frame, and solar-system-barycenter origin. Its response
+includes separate `optimization_status` and `verification_status` fields and
+per-check results. A result is `verified` only when the propagated path,
+terminal orbit, final mass, dry-mass limit, and sampled minimum distances pass
+their tolerances; otherwise the response is `verification_failed`. Infeasible
+or unsuccessful optimization results are `not_eligible`.
+
+Defaults are 10 km maximum position difference along the trajectory, 0.1 m/s
+maximum velocity difference, 1 km terminal position error, 0.1 m/s terminal
+velocity error, 0.01 kg final-mass error, and 0.001 km minimum-distance
+tolerance. The integration step defaults to at most 60 seconds and is aligned
+with the optimizer's trajectory sample times. Minimum distance is checked at
+the independent integration samples. The backend must run in an environment
+with TudatPy installed for this endpoint; it returns HTTP 503 when TudatPy is
+unavailable.
 
 ## Local API status
 
@@ -89,13 +110,18 @@ service separately and configure the frontend URL when ready.
 
 TudatPy is distributed through the `tudat-team` Conda channel rather than
 the configured PyPI index. Create an environment for independent
-TudatPy-based propagation comparisons with:
+TudatPy-based propagation comparisons and the verification endpoint with:
 
 ```powershell
 conda create -n tudat-validation -c tudat-team -c conda-forge python=3.12 scipy spiceypy tudatpy=1.1.0
 conda activate tudat-validation
-python backend/scripts/compare_coast_tudat.py
+python -m pip install -r backend\requirements.txt
+python backend\scripts\compare_coast_tudat.py
+uvicorn app.main:app --app-dir backend --reload
 ```
+
+Run the API from this environment to enable `/verification/trajectory`.
+The regular project virtual environment does not include TudatPy.
 
 The comparison uses the same DE440 and leap-second kernels, point-mass
 gravitational parameters, initial barycentric state, and epoch for both

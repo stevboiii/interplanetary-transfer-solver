@@ -68,21 +68,6 @@ summary:focus-visible {
 
 .brand {
   min-width: 260px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.brand-mark {
-  display: grid;
-  width: 31px;
-  height: 31px;
-  place-items: center;
-  border: 1px solid #9db8d0;
-  color: var(--accent);
-  font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 700;
 }
 
 .brand-name {
@@ -91,7 +76,6 @@ summary:focus-visible {
   letter-spacing: 0.01em;
 }
 
-.brand-caption,
 .eyebrow {
   margin-top: 3px;
   color: var(--muted);
@@ -366,16 +350,9 @@ details[open] .summary-chevron {
 }
 
 .panel-footer {
-  display: flex;
-  align-items: center;
-  gap: 7px;
   padding: 11px 14px;
   color: var(--muted);
   font-size: 10px;
-}
-
-.status-dot-muted {
-  background: #9da3aa;
 }
 
 .analysis-column {

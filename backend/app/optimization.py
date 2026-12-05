@@ -52,7 +52,7 @@ class TransferOptimizer:
         self.orbit_service = orbit_service
 
     def optimize(self, request: TransferOptimizationRequest) -> dict[str, Any]:
-        transfer = self._prepare_transfer(request)
+        transfer = self.prepare_transfer(request)
         attempts: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
 
@@ -161,6 +161,7 @@ class TransferOptimizer:
             "minimum_distance": (
                 best["minimum_distance"] if best else None
             ),
+            "control_history": best["control_history"] if best else None,
             "propulsion": {
                 "kind": transfer.propulsion.kind,
                 "standard_gravity_m_s2": STANDARD_GRAVITY_M_S2,
@@ -173,7 +174,7 @@ class TransferOptimizer:
             "trajectory": best["trajectory"] if best else None,
         }
 
-    def _prepare_transfer(
+    def prepare_transfer(
         self,
         request: TransferOptimizationRequest,
     ) -> PreparedTransfer:
@@ -363,7 +364,7 @@ class TransferOptimizer:
 
         phase_seeds = (0.0, np.pi, np.pi / 2)
         phase_seed = phase_seeds[guess_index % len(phase_seeds)]
-        target_seed = self._target_state_numeric(
+        target_seed = self.target_state_numeric(
             transfer,
             target_semimajor_axis,
             phase_seed,
@@ -663,6 +664,15 @@ class TransferOptimizer:
             duration,
             element_count,
         )
+        control_history = self._build_control_history(
+            solution,
+            transfer.propulsion,
+            directions,
+            activities,
+            commands,
+            duration,
+            element_count,
+        )
         candidate = {
             "attempt": attempt,
             "feasible": feasible,
@@ -671,6 +681,7 @@ class TransferOptimizer:
             "maximum_constraint_violation": maximum_violation,
             "minimum_distance": distance_report,
             "trajectory": trajectory,
+            "control_history": control_history,
         }
         return candidate, attempt
 
@@ -786,8 +797,6 @@ class TransferOptimizer:
                         "thrust_newtons": activity * performance.thrust_newtons,
                         "specific_impulse_seconds": (
                             performance.specific_impulse_seconds
-                            if activity > 1e-8
-                            else 0.0
                         ),
                         "thrust_direction": direction.tolist(),
                         "engine_activity_fraction": activity,
@@ -824,8 +833,6 @@ class TransferOptimizer:
                 ),
                 "specific_impulse_seconds": (
                     final_performance.specific_impulse_seconds
-                    if final_activity > 1e-8
-                    else 0.0
                 ),
                 "thrust_direction": final_direction.tolist(),
                 "engine_activity_fraction": final_activity,
@@ -833,6 +840,48 @@ class TransferOptimizer:
             }
         )
         return samples
+
+    def _build_control_history(
+        self,
+        solution: Any,
+        propulsion: PropulsionModel,
+        directions: list[Any],
+        activities: list[Any],
+        commands: list[Any],
+        duration: float,
+        element_count: int,
+    ) -> list[dict[str, Any]]:
+        controls: list[dict[str, Any]] = []
+        element_duration = duration / element_count
+        for element in range(element_count):
+            activity = float(
+                np.clip(solution.value(activities[element]), 0.0, 1.0)
+            )
+            command = (
+                float(np.clip(solution.value(commands[element]), 0.0, 1.0))
+                if commands
+                else None
+            )
+            performance = propulsion.operating_point(command)
+            direction = np.asarray(
+                solution.value(directions[element]),
+                dtype=float,
+            ).reshape(3)
+            direction /= np.linalg.norm(direction)
+            controls.append(
+                {
+                    "start_seconds": element * element_duration,
+                    "end_seconds": (element + 1) * element_duration,
+                    "thrust_newtons": activity * performance.thrust_newtons,
+                    "specific_impulse_seconds": (
+                        performance.specific_impulse_seconds
+                    ),
+                    "thrust_direction": direction.tolist(),
+                    "engine_activity_fraction": activity,
+                    "operating_command": command,
+                }
+            )
+        return controls
 
     def _minimum_distance_report(
         self,
@@ -874,7 +923,7 @@ class TransferOptimizer:
         }
 
     @staticmethod
-    def _target_state_numeric(
+    def target_state_numeric(
         transfer: PreparedTransfer,
         semimajor_axis: float,
         phase: float,

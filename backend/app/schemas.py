@@ -1,5 +1,5 @@
 from math import hypot, isfinite
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -188,4 +188,31 @@ class TransferOptimizationRequest(BaseModel):
             )
         if self.initial_mass_kg < self.dry_mass_kg:
             raise ValueError("Initial spacecraft mass cannot be below dry mass")
+        return self
+
+
+class TrajectoryVerificationRequest(BaseModel):
+    optimization_request: TransferOptimizationRequest
+    optimization_result: dict[str, Any]
+    maximum_integration_step_seconds: float = Field(default=60, gt=0, le=3600)
+    trajectory_position_tolerance_m: float = Field(default=10000, gt=0)
+    trajectory_velocity_tolerance_m_s: float = Field(default=0.1, gt=0)
+    terminal_position_tolerance_m: float = Field(default=1000, gt=0)
+    terminal_velocity_tolerance_m_s: float = Field(default=0.1, gt=0)
+    mass_tolerance_kg: float = Field(default=0.01, gt=0)
+    minimum_distance_tolerance_km: float = Field(default=0.001, ge=0)
+
+    @model_validator(mode="after")
+    def validate_finite_tolerances(self) -> "TrajectoryVerificationRequest":
+        settings = (
+            self.maximum_integration_step_seconds,
+            self.trajectory_position_tolerance_m,
+            self.trajectory_velocity_tolerance_m_s,
+            self.terminal_position_tolerance_m,
+            self.terminal_velocity_tolerance_m_s,
+            self.mass_tolerance_kg,
+            self.minimum_distance_tolerance_km,
+        )
+        if not all(isfinite(value) for value in settings):
+            raise ValueError("Verification settings must be finite")
         return self
