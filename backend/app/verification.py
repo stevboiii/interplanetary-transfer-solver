@@ -364,12 +364,21 @@ class TrajectoryVerifier:
             if command is not None:
                 command = self._finite_number(command, "operating command")
             direction = np.asarray(control.get("thrust_direction"), dtype=float)
+            direction_norm = (
+                float(np.linalg.norm(direction))
+                if direction.shape == (3,)
+                else float("nan")
+            )
+            expected_direction_norm = 0.0 if activity <= 1e-12 else 1.0
             if (
                 direction.shape != (3,)
                 or not np.all(np.isfinite(direction))
-                or abs(float(np.linalg.norm(direction)) - 1.0) > 1e-6
+                or abs(direction_norm - expected_direction_norm) > 1e-6
             ):
-                raise ValueError("Control thrust direction must be a unit vector")
+                raise ValueError(
+                    "A coast control must have a zero direction; an active control "
+                    "must have a unit direction"
+                )
 
             performance = transfer.propulsion.operating_point(command)
             expected_thrust = activity * performance.thrust_newtons

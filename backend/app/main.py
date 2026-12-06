@@ -53,6 +53,8 @@ grid_jobs_lock = threading.Lock()
 
 
 def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
+    job_grid = PorkchopGridService(transfer_optimizer, trajectory_verifier)
+    warm_start: dict[str, Any] | None = None
     for offset in range(request.batch_offset, 25):
         with grid_jobs_lock:
             job = grid_jobs[job_id]
@@ -61,9 +63,11 @@ def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
                 return
             job["current_offset"] = offset
         try:
-            batch = porkchop_grid.run_batch(
-                request.model_copy(update={"batch_offset": offset, "batch_size": 1})
+            batch = job_grid.run_batch(
+                request.model_copy(update={"batch_offset": offset, "batch_size": 1}),
+                warm_start=warm_start,
             )
+            warm_start = job_grid.last_warm_start
         except Exception as exc:
             with grid_jobs_lock:
                 job = grid_jobs[job_id]

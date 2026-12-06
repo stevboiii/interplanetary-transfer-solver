@@ -104,6 +104,28 @@ function initialGuessMethod(cell: PorkchopGridCell) {
   return typeof method === "string" ? method : "—";
 }
 
+function solverAttemptSummary(cell: PorkchopGridCell) {
+  const attempts = cell.solverDiagnostics?.attempts;
+  if (!Array.isArray(attempts)) return "—";
+  return attempts
+    .filter(isRecord)
+    .map((attempt, index) => {
+      const status = Reflect.get(attempt, "termination_status");
+      const iterations = Reflect.get(attempt, "iterations");
+      const finalIteration = Reflect.get(attempt, "final_iteration");
+      const primal =
+        typeof finalIteration === "object" && finalIteration !== null
+          ? Reflect.get(finalIteration, "inf_pr")
+          : undefined;
+      const dual =
+        typeof finalIteration === "object" && finalIteration !== null
+          ? Reflect.get(finalIteration, "inf_du")
+          : undefined;
+      return `#${index + 1} ${String(status)} · ${String(iterations)} it · pr ${Number(primal).toExponential(2)} · du ${Number(dual).toExponential(2)}`;
+    })
+    .join("; ");
+}
+
 function describeCell(cell: PorkchopGridCell) {
   const status = cell.status.toUpperCase();
   const terminationStatus = ipoptTerminationStatus(cell);
@@ -284,6 +306,7 @@ export function PorkchopPlot({
                   <th scope="col">Arrival</th>
                   <th scope="col">Result</th>
                   <th scope="col">IPOPT termination</th>
+                  <th scope="col">Initial guess attempts</th>
                   <th scope="col">inf_pr</th>
                   <th scope="col">inf_du</th>
                   <th scope="col">objective</th>
@@ -298,7 +321,7 @@ export function PorkchopPlot({
                   <th scope="col">Initial velocity residual norm (km/s)</th>
                   <th scope="col">Terminal position residual norm (km)</th>
                   <th scope="col">Terminal velocity residual norm (km/s)</th>
-                  <th scope="col">Thrust direction unit-norm residual</th>
+                  <th scope="col">Initial thrust-control norm</th>
                   <th scope="col">Activity bound violation</th>
                   <th scope="col">Command bound violation</th>
                   <th scope="col">Thrust bound violation (N)</th>
@@ -317,6 +340,7 @@ export function PorkchopPlot({
                     <td className="porkchop-termination-status">
                       {ipoptTerminationStatus(cell)}
                     </td>
+                    <td>{solverAttemptSummary(cell)}</td>
                     <td>{finalIterationMetric(cell, "inf_pr")}</td>
                     <td>{finalIterationMetric(cell, "inf_du")}</td>
                     <td>{finalIterationMetric(cell, "objective")}</td>
@@ -354,7 +378,7 @@ export function PorkchopPlot({
                     <td>
                       {initialGuessMetric(
                         cell,
-                        "maximum_thrust_direction_norm_residual",
+                        "maximum_thrust_control_norm",
                       )}
                     </td>
                     <td>

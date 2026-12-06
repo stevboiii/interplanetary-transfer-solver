@@ -33,6 +33,7 @@ COLLOCATION_DEGREE = 3
 PATH_CHECK_FRACTIONS = (0.25, 0.5, 0.75)
 FEASIBILITY_TOLERANCE = 1e-7
 ASTRONOMICAL_UNIT_KM = 149_597_870.7
+CONTROL_NORM_SMOOTHING = 1e-6
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,11 @@ class TransferOptimizer:
         self.ephemeris = ephemeris
         self.orbit_service = orbit_service
 
-    def optimize(self, request: TransferOptimizationRequest) -> dict[str, Any]:
+    def optimize(
+        self,
+        request: TransferOptimizationRequest,
+        warm_start: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         transfer = self.prepare_transfer(request)
         attempts: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
@@ -77,6 +82,7 @@ class TransferOptimizer:
                 request,
                 transfer,
                 guess_index,
+                warm_start if guess_index == 0 else None,
             )
             attempts.append(attempt)
             if candidate is not None and candidate["feasible"]:
@@ -119,7 +125,9 @@ class TransferOptimizer:
                     "initial_guess_method",
                     "unknown",
                 ),
-                "engine_control_model": "continuous_duty_cycle_relaxation",
+                "engine_control_model": (
+                    "bounded_thrust_vector_with_smoothed_norm_mass_flow"
+                ),
                 "path_constraint_samples_per_element": (
                     COLLOCATION_DEGREE + len(PATH_CHECK_FRACTIONS)
                 ),
@@ -131,8 +139,25 @@ class TransferOptimizer:
                 "converged": solver_attempt["solver_converged"],
                 "iterations": solver_attempt["iterations"],
                 "final_iteration": solver_attempt["final_iteration"],
+                "nlp_scaling": {
+                    "method": "gradient-based",
+                    "maximum_gradient": 10.0,
+                },
                 "initial_guess_diagnostics": solver_attempt[
                     "initial_guess_diagnostics"
+                ],
+                "attempts": [
+                    {
+                        "initial_guess_index": attempt["initial_guess_index"],
+                        "termination_status": attempt["termination_status"],
+                        "iterations": attempt["iterations"],
+                        "converged": attempt["solver_converged"],
+                        "final_iteration": attempt["final_iteration"],
+                        "initial_guess_diagnostics": attempt[
+                            "initial_guess_diagnostics"
+                        ],
+                    }
+                    for attempt in attempts
                 ],
             },
             "feasibility": {
@@ -198,6 +223,13 @@ class TransferOptimizer:
             },
             "trajectory": best["trajectory"] if best else None,
         }
+
+    def optimize_with_warm_start(
+        self,
+        request: TransferOptimizationRequest,
+        warm_start: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self.optimize(request, warm_start=warm_start)
 
     def prepare_transfer(
         self,
@@ -312,6 +344,7 @@ class TransferOptimizer:
         request: TransferOptimizationRequest,
         transfer: PreparedTransfer,
         guess_index: int,
+        warm_start: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         duration = transfer.end_et - transfer.start_et
         element_count = request.mesh_elements
@@ -442,19 +475,31 @@ class TransferOptimizer:
         initial_guess_fallback_reason: str | None = None
         lambert_seed: LambertCollocationSeed | None = None
         if guess_index == 0:
-            try:
-                lambert_seed = self._build_lambert_collocation_seed(
-                    request,
+            if warm_start is not None:
+                lambert_seed = self._build_neighboring_grid_seed(
                     transfer,
                     target_semimajor_axis,
                     element_count,
                     roots,
+                    warm_start,
                 )
-            except (LambertError, KeyError) as exc:
-                initial_guess_fallback_reason = str(exc)
-            else:
-                initial_guess_method = "lambert_nbody_finite_thrust"
-                phase_seed = lambert_seed.arrival_phase
+                if lambert_seed is not None:
+                    initial_guess_method = "neighboring_grid_solution"
+                    phase_seed = lambert_seed.arrival_phase
+            if lambert_seed is None:
+                try:
+                    lambert_seed = self._build_lambert_collocation_seed(
+                        request,
+                        transfer,
+                        target_semimajor_axis,
+                        element_count,
+                        roots,
+                    )
+                except (LambertError, KeyError) as exc:
+                    initial_guess_fallback_reason = str(exc)
+                else:
+                    initial_guess_method = "lambert_nbody_finite_thrust"
+                    phase_seed = lambert_seed.arrival_phase
         target_seed = self.target_state_numeric(
             transfer,
             target_semimajor_axis,
@@ -510,8 +555,7 @@ class TransferOptimizer:
             [opti.variable(7) for _ in range(degree)]
             for _ in range(element_count)
         ]
-        directions = [opti.variable(3) for _ in range(element_count)]
-        activities = [opti.variable() for _ in range(element_count)]
+        thrust_controls = [opti.variable(3) for _ in range(element_count)]
         commands = (
             [opti.variable() for _ in range(element_count)]
             if transfer.propulsion.kind == "variable"
@@ -551,10 +595,8 @@ class TransferOptimizer:
         inequalities.extend((arrival_phase, 2 * np.pi - arrival_phase))
 
         for element in range(element_count):
-            control_direction = directions[element]
-            activity = activities[element]
-            equalities.append(ca.dot(control_direction, control_direction) - 1)
-            inequalities.extend((activity, 1 - activity))
+            thrust_control = thrust_controls[element]
+            inequalities.append(1 - ca.dot(thrust_control, thrust_control))
             if commands:
                 inequalities.extend((commands[element], 1 - commands[element]))
 
@@ -625,8 +667,7 @@ class TransferOptimizer:
                 )
                 dynamics = self._dynamics(
                     collocation_state,
-                    directions[element],
-                    activities[element],
+                    thrust_controls[element],
                     commands[element] if commands else None,
                     transfer,
                     body_positions_at(normalized_time),
@@ -700,8 +741,10 @@ class TransferOptimizer:
                 if lambert_seed is not None
                 else activity_seed
             )
-            opti.set_initial(directions[element], direction_initial)
-            opti.set_initial(activities[element], activity_initial)
+            opti.set_initial(
+                thrust_controls[element],
+                activity_initial * direction_initial,
+            )
             if commands:
                 command_initial = (
                     lambert_seed.commands[element]
@@ -714,6 +757,8 @@ class TransferOptimizer:
             "print_time": False,
             "ipopt.print_level": 0,
             "ipopt.max_iter": request.max_iterations,
+            "ipopt.nlp_scaling_method": "gradient-based",
+            "ipopt.nlp_scaling_max_gradient": 10.0,
             "ipopt.tol": 1e-9,
             "ipopt.constr_viol_tol": FEASIBILITY_TOLERANCE,
             "ipopt.acceptable_tol": 1e-7,
@@ -833,8 +878,7 @@ class TransferOptimizer:
             transfer,
             states,
             collocation_states,
-            directions,
-            activities,
+            thrust_controls,
             commands,
             roots,
             position_scale,
@@ -848,8 +892,7 @@ class TransferOptimizer:
         control_history = self._build_control_history(
             solution,
             transfer.propulsion,
-            directions,
-            activities,
+            thrust_controls,
             commands,
             duration,
             element_count,
@@ -927,6 +970,7 @@ class TransferOptimizer:
         }
         maximum_thrust_violation = 0.0
         maximum_direction_norm_residual = 0.0
+        maximum_thrust_control_norm = 0.0
         maximum_activity_violation = 0.0
         maximum_command_violation = 0.0
         minimum_mass = float("inf")
@@ -945,6 +989,10 @@ class TransferOptimizer:
             maximum_direction_norm_residual = max(
                 maximum_direction_norm_residual,
                 abs(float(np.linalg.norm(direction)) - 1.0),
+            )
+            maximum_thrust_control_norm = max(
+                maximum_thrust_control_norm,
+                float(np.linalg.norm(activity * direction)),
             )
             performance = transfer.propulsion.operating_point(command)
             maximum_activity_violation = max(
@@ -1073,6 +1121,7 @@ class TransferOptimizer:
             "maximum_thrust_direction_norm_residual": (
                 maximum_direction_norm_residual
             ),
+            "maximum_thrust_control_norm": maximum_thrust_control_norm,
             "maximum_activity_bound_violation": maximum_activity_violation,
             "maximum_operating_command_bound_violation": maximum_command_violation,
             "dry_mass_violation_kg": max(
@@ -1081,6 +1130,139 @@ class TransferOptimizer:
             ),
             "minimum_seed_mass_kg": minimum_mass,
         }
+
+    def _build_neighboring_grid_seed(
+        self,
+        transfer: PreparedTransfer,
+        target_semimajor_axis: float,
+        element_count: int,
+        roots: list[float],
+        result: dict[str, Any],
+    ) -> LambertCollocationSeed | None:
+        trajectory = result.get("trajectory")
+        control_history = result.get("control_history")
+        arrival_phase_result = result.get("arrival_phase")
+        if (
+            not isinstance(trajectory, list)
+            or len(trajectory) < 2
+            or not isinstance(control_history, list)
+            or not control_history
+            or not isinstance(arrival_phase_result, dict)
+        ):
+            return None
+        try:
+            phase = float(arrival_phase_result["true_anomaly_deg"]) * np.pi / 180
+            if not isfinite(phase):
+                return None
+            phase %= 2 * np.pi
+            samples = sorted(
+                (
+                    float(item["elapsed_seconds"]),
+                    np.asarray(
+                        [
+                            *item["position_km"],
+                            *item["velocity_km_s"],
+                            item["mass_kg"],
+                        ],
+                        dtype=float,
+                    ),
+                )
+                for item in trajectory
+                if isinstance(item, dict)
+            )
+            if len(samples) < 2 or samples[-1][0] <= 0:
+                return None
+            sample_times = np.asarray(
+                [sample[0] / samples[-1][0] for sample in samples], dtype=float
+            )
+            if (
+                not np.all(np.isfinite(sample_times))
+                or np.any(np.diff(sample_times) <= 0)
+            ):
+                return None
+            sample_states = np.asarray([sample[1] for sample in samples])
+            if sample_states.shape[1] != 7 or not np.all(np.isfinite(sample_states)):
+                return None
+
+            first_state = sample_states[0]
+            position_delta = transfer.departure_state[:3] - first_state[:3]
+            velocity_delta = transfer.departure_state[3:6] - first_state[3:6]
+
+            def interpolate_state(fraction: float) -> np.ndarray:
+                values = np.asarray(
+                    [
+                        np.interp(fraction, sample_times, sample_states[:, index])
+                        for index in range(7)
+                    ],
+                    dtype=float,
+                )
+                values[:3] += position_delta
+                values[3:6] += velocity_delta
+                if fraction <= 0:
+                    return transfer.departure_state.copy()
+                if fraction >= 1:
+                    target = self.target_state_numeric(
+                        transfer,
+                        target_semimajor_axis,
+                        phase,
+                    )
+                    return np.concatenate((target, [values[6]]))
+                return values
+
+            normalized_times = {
+                round(index / element_count, 14)
+                for index in range(element_count + 1)
+            }
+            normalized_times.update(
+                round((element + roots[collocation_index]) / element_count, 14)
+                for element in range(element_count)
+                for collocation_index in range(1, len(roots))
+            )
+            states = {
+                time_value: interpolate_state(time_value)
+                for time_value in normalized_times
+            }
+
+            directions: list[np.ndarray] = []
+            activities: list[float] = []
+            commands: list[float] = []
+            for element in range(element_count):
+                source_index = min(
+                    int((element + 0.5) * len(control_history) / element_count),
+                    len(control_history) - 1,
+                )
+                control = control_history[source_index]
+                if not isinstance(control, dict):
+                    return None
+                direction = np.asarray(control["thrust_direction"], dtype=float)
+                if direction.shape != (3,) or not np.all(np.isfinite(direction)):
+                    return None
+                activity = float(control["engine_activity_fraction"])
+                if not isfinite(activity):
+                    return None
+                activity = float(np.clip(activity, 0.0, 1.0))
+                directions.append(
+                    self._unit_direction(
+                        direction,
+                        np.array([1.0, 0.0, 0.0]),
+                    )
+                )
+                activities.append(activity)
+                command = control.get("operating_command")
+                commands.append(
+                    float(np.clip(command, 0.0, 1.0))
+                    if isinstance(command, (int, float)) and isfinite(command)
+                    else 0.5
+                )
+            return LambertCollocationSeed(
+                arrival_phase=phase,
+                states_by_time=states,
+                directions=tuple(directions),
+                activities=tuple(activities),
+                commands=tuple(commands),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
 
     def _build_lambert_collocation_seed(
         self,
@@ -1394,8 +1576,7 @@ class TransferOptimizer:
     def _dynamics(
         self,
         state: Any,
-        direction: Any,
-        activity: Any,
+        thrust_control: Any,
         command: Any,
         transfer: PreparedTransfer,
         body_positions: dict[str, np.ndarray],
@@ -1429,10 +1610,13 @@ class TransferOptimizer:
             thrust = thrust_curve(command)
             specific_impulse = isp_curve(command)
         acceleration += (
-            activity
-            * thrust
+            thrust
             / (mass_scale * state[6] * 1000.0)
-            * direction
+            * thrust_control
+        )
+        activity = ca.sqrt(
+            ca.dot(thrust_control, thrust_control)
+            + CONTROL_NORM_SMOOTHING**2
         )
         mass_flow = -activity * thrust / (
             specific_impulse * STANDARD_GRAVITY_M_S2
@@ -1457,8 +1641,7 @@ class TransferOptimizer:
         transfer: PreparedTransfer,
         states: list[Any],
         collocation_states: list[list[Any]],
-        directions: list[Any],
-        activities: list[Any],
+        thrust_controls: list[Any],
         commands: list[Any],
         roots: list[float],
         position_scale: float,
@@ -1478,12 +1661,14 @@ class TransferOptimizer:
                     for state in collocation_states[element]
                 ],
             ]
-            direction = np.asarray(
-                solution.value(directions[element]), dtype=float
+            thrust_control = np.asarray(
+                solution.value(thrust_controls[element]), dtype=float
             ).reshape(3)
-            direction /= np.linalg.norm(direction)
-            activity = float(
-                np.clip(solution.value(activities[element]), 0.0, 1.0)
+            activity = float(np.linalg.norm(thrust_control))
+            direction = (
+                thrust_control / activity
+                if activity > 1e-12
+                else np.zeros(3, dtype=float)
             )
             command = (
                 float(np.clip(solution.value(commands[element]), 0.0, 1.0))
@@ -1528,12 +1713,14 @@ class TransferOptimizer:
             solution.value(states[-1]), dtype=float
         ).reshape(7)
         final_element = element_count - 1
-        final_direction = np.asarray(
-            solution.value(directions[final_element]), dtype=float
+        final_thrust_control = np.asarray(
+            solution.value(thrust_controls[final_element]), dtype=float
         ).reshape(3)
-        final_direction /= np.linalg.norm(final_direction)
-        final_activity = float(
-            np.clip(solution.value(activities[final_element]), 0.0, 1.0)
+        final_activity = float(np.linalg.norm(final_thrust_control))
+        final_direction = (
+            final_thrust_control / final_activity
+            if final_activity > 1e-12
+            else np.zeros(3, dtype=float)
         )
         final_command = (
             float(np.clip(solution.value(commands[final_element]), 0.0, 1.0))
@@ -1570,8 +1757,7 @@ class TransferOptimizer:
         self,
         solution: Any,
         propulsion: PropulsionModel,
-        directions: list[Any],
-        activities: list[Any],
+        thrust_controls: list[Any],
         commands: list[Any],
         duration: float,
         element_count: int,
@@ -1579,20 +1765,22 @@ class TransferOptimizer:
         controls: list[dict[str, Any]] = []
         element_duration = duration / element_count
         for element in range(element_count):
-            activity = float(
-                np.clip(solution.value(activities[element]), 0.0, 1.0)
-            )
+            thrust_control = np.asarray(
+                solution.value(thrust_controls[element]),
+                dtype=float,
+            ).reshape(3)
+            activity = float(np.linalg.norm(thrust_control))
             command = (
                 float(np.clip(solution.value(commands[element]), 0.0, 1.0))
                 if commands
                 else None
             )
             performance = propulsion.operating_point(command)
-            direction = np.asarray(
-                solution.value(directions[element]),
-                dtype=float,
-            ).reshape(3)
-            direction /= np.linalg.norm(direction)
+            direction = (
+                thrust_control / activity
+                if activity > 1e-12
+                else np.zeros(3, dtype=float)
+            )
             controls.append(
                 {
                     "start_seconds": element * element_duration,

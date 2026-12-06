@@ -92,13 +92,21 @@ times each body's reference radius, or 25 times the Sun's radius;
 defaults. Distance constraints are checked at the collocation nodes and
 three additional points inside each mesh element.
 
-IPOPT cannot represent discrete engine on/off decisions. The initial NLP
-therefore uses a continuous `engine_activity_fraction` from 0 to 1 for each
-mesh element. Fractional activity represents an averaged duty cycle (with
-thrust and mass flow scaled together), not a literal fractional-throttle
-engine model. Variable-engine thrust and Isp remain coupled by the single
-interpolated operating command. This relaxation does not claim to optimize
-categorical engine modes.
+IPOPT cannot represent discrete engine on/off decisions. The NLP uses a
+three-component thrust-control vector with norm bounded by 1 for each mesh
+element. Its magnitude is the continuous `engine_activity_fraction`, and its
+direction sets the thrust direction. A smoothed norm couples thrust magnitude
+and mass flow without a unit-direction constraint during coasting. The control
+vector can be zero without a defined direction; its small smoothing term
+introduces only a negligible idle mass-flow floor. Variable-engine thrust and
+Isp remain coupled by the single interpolated operating command. This
+relaxation does not claim to optimize categorical engine modes. In the 5 × 5
+grid, the last successful solution also seeds the next point's state and
+control guesses.
+
+IPOPT uses gradient-based NLP scaling with a maximum scaled gradient of 10.
+Solver diagnostics include final-iteration primal and dual infeasibility,
+step lengths, barrier parameter, and a summary of every initial-guess attempt.
 
 Requests and outputs use UTC ISO timestamps (converted to SPICE ET seconds),
 position in km, velocity in km/s, orbit altitudes in km and angles in degrees,

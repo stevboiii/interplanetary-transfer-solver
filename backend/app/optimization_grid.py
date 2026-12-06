@@ -21,10 +21,12 @@ class PorkchopGridService:
     ) -> None:
         self.optimizer = optimizer
         self.verifier = verifier
+        self.last_warm_start: dict[str, Any] | None = None
 
     def run_batch(
         self,
         request: PorkchopGridBatchRequest,
+        warm_start: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         for body_key in (
             *request.mission.force_bodies,
@@ -85,7 +87,15 @@ class PorkchopGridService:
                 }
             )
             try:
-                optimization_result = self.optimizer.optimize(mission)
+                if warm_start is not None and hasattr(
+                    self.optimizer, "optimize_with_warm_start"
+                ):
+                    optimization_result = self.optimizer.optimize_with_warm_start(
+                        mission,
+                        warm_start,
+                    )
+                else:
+                    optimization_result = self.optimizer.optimize(mission)
             except (KeyError, ValueError, RuntimeError) as exc:
                 points.append(
                     {
@@ -98,6 +108,13 @@ class PorkchopGridService:
                     }
                 )
                 continue
+
+            if (
+                optimization_result.get("status") == "optimized"
+                and isinstance(optimization_result.get("trajectory"), list)
+                and isinstance(optimization_result.get("control_history"), list)
+            ):
+                self.last_warm_start = optimization_result
 
             optimization_status = optimization_result.get(
                 "optimization_status",
