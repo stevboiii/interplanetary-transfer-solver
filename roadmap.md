@@ -3,9 +3,10 @@
 This roadmap carries the development milestones moved from `plan.md` and
 records their current status. Status reflects the project history and the
 current repository; partially implemented milestones are not treated as
-complete. The 8 × 8 grid and Lambert-based burn/coast/burn collocation
+complete. The 5 × 5 grid and Lambert-based burn/coast/burn collocation
 seed are implemented; end-to-end convergence across the grid remains to
-be validated.
+be validated. The optimizer now uses AU/orbital-time scales and exposes
+final-iteration IPOPT diagnostics for grid points.
 
 ## Milestone status
 
@@ -18,7 +19,7 @@ be validated.
 | 5. Propulsion models | Complete |
 | 6. Single-transfer optimization | Implemented; convergence reliability remains active work |
 | 7. Independent verification | Complete |
-| 8. Porkchop grid | In progress; 8×8 and Lambert-based initialization are implemented, but grid-wide convergence remains to be validated |
+| 8. Porkchop grid | In progress; 5×5 and Lambert-based initialization are implemented, but grid-wide convergence remains to be validated |
 | 9. Exact-point optimization | Planned |
 | 10. Visualization and exports | Partial; a trajectory map is present, while the full milestone scope remains |
 | 11. Performance and robustness | In progress |
@@ -83,7 +84,7 @@ be validated.
 
 ### Milestone 8 — Porkchop grid
 
-- Generate the initial 8 × 8 (64-point) date grid.
+- Generate the initial 5 × 5 (25-point) date grid.
 - Solve grid points in batches.
 - Display results progressively.
 - Store grid-point solutions in browser-session memory.

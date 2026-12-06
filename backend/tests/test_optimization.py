@@ -4,13 +4,24 @@ import numpy as np
 import pytest
 
 from app.ephemeris import Body
-from app.optimization import TransferOptimizer
+from app.optimization import ASTRONOMICAL_UNIT_KM, TransferOptimizer
 from app.orbits import OrbitService
 from app.schemas import TransferOptimizationRequest
 
 
 class StaticEphemeris:
     def __init__(self) -> None:
+        self.sun = Body(
+            "sun",
+            "Sun",
+            10,
+            10,
+            132712440041.27942,
+            696340.0,
+        )
+        self.earth_orbital_speed = math.sqrt(
+            self.sun.gravitational_parameter_km3_s2 / ASTRONOMICAL_UNIT_KM
+        )
         self.earth = Body(
             "earth",
             "Earth",
@@ -24,6 +35,8 @@ class StaticEphemeris:
         return float(utc)
 
     def get_body(self, body_key: str) -> Body:
+        if body_key.lower() == "sun":
+            return self.sun
         if body_key.lower() != "earth":
             raise KeyError(f"Unsupported body: {body_key}")
         return self.earth
@@ -36,11 +49,21 @@ class StaticEphemeris:
 
     def state_at_et(self, et: float, body_key: str) -> dict[str, object]:
         body = self.get_body(body_key)
+        if body.key == "sun":
+            position = [0.0, 0.0, 0.0]
+            velocity = [0.0, 0.0, 0.0]
+        else:
+            position = [
+                ASTRONOMICAL_UNIT_KM,
+                self.earth_orbital_speed * et,
+                0.0,
+            ]
+            velocity = [0.0, self.earth_orbital_speed, 0.0]
         return {
             "body": body.key,
             "et_seconds": et,
-            "position_km": [0.0, 0.0, 0.0],
-            "velocity_km_s": [0.0, 0.0, 0.0],
+            "position_km": position,
+            "velocity_km_s": velocity,
         }
 
 
@@ -76,7 +99,7 @@ def build_request(initial_guess_count: int = 1) -> TransferOptimizationRequest:
             "force_bodies": ["earth"],
             "mesh_elements": 4,
             "initial_guess_count": initial_guess_count,
-            "max_iterations": 500,
+            "max_iterations": 2000,
         }
     )
 
@@ -89,6 +112,12 @@ def test_optimizer_converges_with_multiple_initial_guesses() -> None:
 
     assert result["status"] == "optimized"
     assert result["solver"]["converged"] is True
+    assert result["solver"]["final_iteration"]["inf_pr"] is not None
+    assert result["solver"]["final_iteration"]["inf_du"] is not None
+    assert result["solver"]["final_iteration"]["objective"] is not None
+    assert result["solver"]["final_iteration"]["lg(mu)"] is not None
+    assert result["solver"]["final_iteration"]["alpha_pr"] is not None
+    assert result["solver"]["final_iteration"]["alpha_du"] is not None
     assert result["feasibility"]["passed"] is True
     assert len(result["initial_guess_attempts"]) == 2
     assert result["verification_status"] == "not_performed"
@@ -114,9 +143,26 @@ def test_optimizer_target_position_matches_selected_orbit_phase() -> None:
     result = optimizer.optimize(build_request())
 
     assert result["status"] == "optimized"
+    departure_state = optimizer.prepare_transfer(build_request()).departure_state
+    np.testing.assert_allclose(
+        result["trajectory"][0]["position_km"],
+        departure_state[:3],
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(
+        result["trajectory"][0]["velocity_km_s"],
+        departure_state[3:6],
+        atol=1e-6,
+    )
     final_position = np.asarray(result["trajectory"][-1]["position_km"])
     radius = ephemeris.earth.reference_radius_km + 1000
-    assert np.linalg.norm(final_position) == pytest.approx(radius, abs=1e-3)
+    earth_position = np.asarray(
+        ephemeris.state_at_et(300, "earth")["position_km"],
+    )
+    assert np.linalg.norm(final_position - earth_position) == pytest.approx(
+        radius,
+        abs=1e-3,
+    )
     assert 0 <= result["arrival_phase"]["true_anomaly_deg"] < 360
     assert math.isfinite(result["minimum_distance"]["minimum_distance_km"])
     assert result["minimum_distance"]["minimum_distance_km"] >= (

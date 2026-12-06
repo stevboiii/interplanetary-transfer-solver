@@ -1,6 +1,6 @@
 import type { PorkchopGridCell } from "./porkchop-types";
 
-const GRID_SIZE = 8;
+const GRID_SIZE = 5;
 const VIEW_SIZE = 520;
 const PLOT_X = 74;
 const PLOT_Y = 24;
@@ -59,6 +59,21 @@ function ipoptTerminationStatus(cell: PorkchopGridCell) {
   if (cell.status === "pending") return "Pending";
   if (cell.status === "running") return "Running";
   return "Not reported";
+}
+
+function finalIterationMetric(cell: PorkchopGridCell, name: string) {
+  const finalIteration = cell.solverDiagnostics?.final_iteration;
+  if (
+    typeof finalIteration !== "object" ||
+    finalIteration === null ||
+    Array.isArray(finalIteration)
+  ) {
+    return "—";
+  }
+  const value = Reflect.get(finalIteration, name);
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toExponential(3)
+    : "—";
 }
 
 function describeCell(cell: PorkchopGridCell) {
@@ -227,6 +242,10 @@ export function PorkchopPlot({
           <summary>
             Grid point diagnostics · {completedCount} of {cells.length} complete
           </summary>
+          <p className="porkchop-diagnostics-note">
+            Final-iteration IPOPT values; objective and infeasibilities use
+            scaled NLP units.
+          </p>
           <div className="porkchop-diagnostics-table">
             <table>
               <thead>
@@ -236,6 +255,12 @@ export function PorkchopPlot({
                   <th scope="col">Arrival</th>
                   <th scope="col">Result</th>
                   <th scope="col">IPOPT termination</th>
+                  <th scope="col">inf_pr</th>
+                  <th scope="col">inf_du</th>
+                  <th scope="col">objective</th>
+                  <th scope="col">lg(mu)</th>
+                  <th scope="col">alpha_pr</th>
+                  <th scope="col">alpha_du</th>
                 </tr>
               </thead>
               <tbody>
@@ -250,6 +275,12 @@ export function PorkchopPlot({
                     <td className="porkchop-termination-status">
                       {ipoptTerminationStatus(cell)}
                     </td>
+                    <td>{finalIterationMetric(cell, "inf_pr")}</td>
+                    <td>{finalIterationMetric(cell, "inf_du")}</td>
+                    <td>{finalIterationMetric(cell, "objective")}</td>
+                    <td>{finalIterationMetric(cell, "lg(mu)")}</td>
+                    <td>{finalIterationMetric(cell, "alpha_pr")}</td>
+                    <td>{finalIterationMetric(cell, "alpha_du")}</td>
                   </tr>
                 ))}
               </tbody>

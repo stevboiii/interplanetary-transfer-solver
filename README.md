@@ -68,9 +68,19 @@ If the Lambert seed cannot be built, the solver reports that it used the
 legacy linear fallback.
 
 `mesh_elements`, `initial_guess_count`, and `max_iterations` control the
-internal solve effort. All selected force bodies plus the departure and
-arrival bodies are included in the gravity model. Collision avoidance uses
-1.10 times each body's reference radius, or 25 times the Sun's radius;
+internal solve effort; `max_iterations` defaults to 2,000 (maximum 5,000).
+The collocation state uses coordinates translated by the departure body's
+state at departure. Interplanetary solves use 1 AU for length and
+`sqrt(AU^3 / mu_sun)` for time; same-body solves use the larger configured
+orbital radius and the central body's gravitational parameter. Velocity uses
+the corresponding length/time scale and mass uses initial spacecraft mass.
+IPOPT's final-iteration diagnostics
+(`inf_pr`, `inf_du`, objective, `lg(mu)`, `alpha_pr`, and `alpha_du`) are
+returned with the solver result; objective and infeasibilities are in the
+scaled NLP units, objective is the negative final-mass fraction, and `lg(mu)`
+is `log10(mu)`. All selected force bodies plus the departure and arrival
+bodies are included in the gravity model. Collision avoidance uses 1.10
+times each body's reference radius, or 25 times the Sun's radius;
 `body_min_distance_factor` and `sun_min_distance_factor` can override these
 defaults. Distance constraints are checked at the collocation nodes and
 three additional points inside each mesh element.
@@ -82,6 +92,12 @@ thrust and mass flow scaled together), not a literal fractional-throttle
 engine model. Variable-engine thrust and Isp remain coupled by the single
 interpolated operating command. This relaxation does not claim to optimize
 categorical engine modes.
+
+Requests and outputs use UTC ISO timestamps (converted to SPICE ET seconds),
+position in km, velocity in km/s, orbit altitudes in km and angles in degrees,
+mass in kg, thrust in N, and specific impulse in seconds. SPICE state queries
+use J2000 relative to the solar-system barycenter and return km and km/s;
+thrust acceleration is converted from m/s² to km/s² in the optimizer.
 
 Results report solver termination, convergence, constraint feasibility,
 final mass, propellant consumed, selected arrival phase, sampled path
@@ -112,7 +128,7 @@ unavailable.
 ## Porkchop grid
 
 `POST /optimization/grid/batch` computes a row-major batch from a fixed
-8 × 8 grid (64 date pairs). The request contains a normal `mission` object for
+5 × 5 grid (25 date pairs). The request contains a normal `mission` object for
 `/optimization/transfer`, four date-only window endpoints, `batch_offset`,
 and `batch_size` (1–5). Each date window is sampled evenly with both
 endpoints included. Arrival epochs that are not after departure are marked
@@ -162,12 +178,15 @@ Example request shape:
 The service optimizes and independently verifies each feasible point.
 Only successfully verified points include propellant/final-mass values and
 the stored optimization and verification results; other outcomes include
-their status and any available failure reason. The grid endpoint requires
-TudatPy whenever a batch contains an arrival-after-departure point and
-returns HTTP 503 if it is unavailable.
+their status, any available failure reason, and IPOPT's final-iteration
+diagnostics (`inf_pr`, `inf_du`, objective, `lg(mu)`, `alpha_pr`, and
+`alpha_du`). The grid endpoint requires TudatPy whenever a batch contains an
+arrival-after-departure point and returns HTTP 503 if it is unavailable.
 
-The workspace submits one point per request, updates the 8 × 8 plot as
-responses arrive, and can stop after the in-flight point finishes. Results
+The workspace submits one point per request, updates the 5 × 5 plot as
+responses arrive, and can stop after the in-flight point finishes. An
+expandable diagnostics table displays each point's IPOPT termination status
+and final-iteration values. Results
 and trajectories are retained in page memory only and are lost on reload.
 Verified cells are selectable to show their stored trajectory without
 re-optimizing. The square porkchop plot is shown beside a solar-system

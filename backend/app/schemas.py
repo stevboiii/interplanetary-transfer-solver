@@ -177,7 +177,7 @@ class TransferOptimizationRequest(BaseModel):
     )
     mesh_elements: int = Field(default=12, ge=2, le=40)
     initial_guess_count: int = Field(default=1, ge=1, le=3)
-    max_iterations: int = Field(default=500, ge=100, le=5000)
+    max_iterations: int = Field(default=2000, ge=100, le=5000)
     body_min_distance_factor: float = Field(default=1.1, ge=1)
     sun_min_distance_factor: float = Field(default=25, ge=1)
 
@@ -225,7 +225,7 @@ class PorkchopGridBatchRequest(BaseModel):
     departure_window_end: date
     arrival_window_start: date
     arrival_window_end: date
-    batch_offset: int = Field(default=0, ge=0, lt=64)
+    batch_offset: int = Field(default=0, ge=0, lt=25)
     batch_size: int = Field(default=1, ge=1, le=5)
 
     @model_validator(mode="after")

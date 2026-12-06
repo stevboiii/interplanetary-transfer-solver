@@ -529,6 +529,12 @@ details[open] .summary-chevron {
   font-weight: 600;
 }
 
+.porkchop-diagnostics-note {
+  margin: 0 0 7px;
+  color: var(--muted);
+  font-size: 9px;
+}
+
 .porkchop-diagnostics-table {
   max-height: 260px;
   overflow: auto;

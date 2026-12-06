@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import degrees, isfinite
+from math import degrees, isfinite, log10
 from typing import Any
 
 import casadi as ca
@@ -31,6 +31,7 @@ from app.schemas import (
 COLLOCATION_DEGREE = 3
 PATH_CHECK_FRACTIONS = (0.25, 0.5, 0.75)
 FEASIBILITY_TOLERANCE = 1e-7
+ASTRONOMICAL_UNIT_KM = 149_597_870.7
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ class TransferOptimizer:
                 "termination_status": solver_attempt["termination_status"],
                 "converged": solver_attempt["solver_converged"],
                 "iterations": solver_attempt["iterations"],
+                "final_iteration": solver_attempt["final_iteration"],
             },
             "feasibility": {
                 "passed": best is not None,
@@ -309,23 +311,60 @@ class TransferOptimizer:
             self.ephemeris.get_body(transfer.arrival_body.key).reference_radius_km
             + transfer.target_orbit.altitude_km
         )
-        position_scale = max(
-            float(np.linalg.norm(transfer.departure_state[:3])),
-            float(np.linalg.norm(transfer.arrival_body_position_km)),
-            target_semimajor_axis,
-            1.0,
+        departure_body_state = self.ephemeris.state_at_et(
+            transfer.start_et,
+            transfer.departure_body.key,
         )
-        velocity_scale = max(
-            float(np.linalg.norm(transfer.departure_state[3:6])),
-            float(np.linalg.norm(transfer.arrival_body_velocity_km_s)),
-            1.0,
+        departure_body_position = np.asarray(
+            departure_body_state["position_km"],
+            dtype=float,
         )
+        departure_body_velocity = np.asarray(
+            departure_body_state["velocity_km_s"],
+            dtype=float,
+        )
+        position_origin_km = departure_body_position
+        velocity_origin_km_s = departure_body_velocity
+        same_body_transfer = (
+            transfer.departure_body.key == transfer.arrival_body.key
+        )
+        if same_body_transfer:
+            departure_semimajor_axis = (
+                transfer.departure_body.reference_radius_km
+                + request.departure_orbit.altitude_km
+            )
+            position_scale = max(
+                departure_semimajor_axis,
+                target_semimajor_axis,
+            )
+            characteristic_mu = (
+                transfer.departure_body.gravitational_parameter_km3_s2
+            )
+        else:
+            position_scale = ASTRONOMICAL_UNIT_KM
+            characteristic_mu = (
+                self.ephemeris.get_body("sun").gravitational_parameter_km3_s2
+            )
+        time_scale = float(
+            np.sqrt(position_scale**3 / characteristic_mu)
+        )
+        velocity_scale = position_scale / time_scale
         mass_scale = request.initial_mass_kg
         scales = np.array(
             [position_scale] * 3 + [velocity_scale] * 3 + [mass_scale],
             dtype=float,
         )
-        start_scaled = transfer.departure_state / scales
+
+        def scale_state(state: np.ndarray) -> np.ndarray:
+            return np.concatenate(
+                (
+                    (state[:3] - position_origin_km) / position_scale,
+                    (state[3:6] - velocity_origin_km_s) / velocity_scale,
+                    [state[6] / mass_scale],
+                )
+            )
+
+        start_scaled = scale_state(transfer.departure_state)
         step = 1.0 / element_count
         ephemeris_cache: dict[float, dict[str, np.ndarray]] = {}
 
@@ -378,7 +417,10 @@ class TransferOptimizer:
                 ca.DM(transfer.arrival_body_velocity_km_s)
                 + rotation @ velocity_perifocal
             )
-            return ca.vertcat(position, velocity) / ca.DM(scales[:6])
+            return ca.vertcat(
+                (position - ca.DM(position_origin_km)) / position_scale,
+                (velocity - ca.DM(velocity_origin_km_s)) / velocity_scale,
+            )
 
         phase_seeds = (0.0, np.pi, np.pi / 2)
         phase_seed = phase_seeds[guess_index % len(phase_seeds)]
@@ -406,8 +448,8 @@ class TransferOptimizer:
             target_semimajor_axis,
             phase_seed,
         )
-        end_scaled = np.concatenate(
-            (target_seed / scales[:6], [request.initial_mass_kg / mass_scale])
+        end_scaled = scale_state(
+            np.concatenate((target_seed, [request.initial_mass_kg]))
         )
 
         opti = ca.Opti()
@@ -492,14 +534,16 @@ class TransferOptimizer:
                 )
                 safe_distance = safety_factor * body.reference_radius_km
                 relative_scaled = (
-                    state[:3] - ca.DM(body_positions[body.key] / position_scale)
+                    state[:3]
+                    - ca.DM(
+                        (body_positions[body.key] - position_origin_km)
+                        / position_scale
+                    )
                 )
                 distance_scaled = ca.sqrt(
                     ca.dot(relative_scaled, relative_scaled) + 1e-16
                 )
-                inequalities.append(
-                    distance_scaled * position_scale / safe_distance - 1
-                )
+                inequalities.append(distance_scaled - safe_distance / position_scale)
 
         for node_index, state in enumerate(states):
             add_state_path_constraints(state, node_index / element_count)
@@ -531,6 +575,9 @@ class TransferOptimizer:
                     body_positions_at(normalized_time),
                     duration,
                     scales,
+                    time_scale,
+                    position_origin_km,
+                    velocity_origin_km_s,
                     thrust_curve,
                     isp_curve,
                 )
@@ -568,7 +615,9 @@ class TransferOptimizer:
         for node_index, state in enumerate(states):
             fraction = node_index / element_count
             state_seed = (
-                lambert_seed.states_by_time[round(fraction, 14)] / scales
+                scale_state(
+                    lambert_seed.states_by_time[round(fraction, 14)]
+                )
                 if lambert_seed is not None
                 else (1 - fraction) * start_scaled + fraction * end_scaled
             )
@@ -583,7 +632,9 @@ class TransferOptimizer:
             ):
                 fraction = (element + roots[collocation_index]) / element_count
                 state_seed = (
-                    lambert_seed.states_by_time[round(fraction, 14)] / scales
+                    scale_state(
+                        lambert_seed.states_by_time[round(fraction, 14)]
+                    )
                     if lambert_seed is not None
                     else (1 - fraction) * start_scaled + fraction * end_scaled
                 )
@@ -631,6 +682,7 @@ class TransferOptimizer:
                     stats.get("return_status", "solver_exception")
                 ),
                 "iterations": int(stats.get("iter_count", 0)),
+                "final_iteration": self._final_iteration_diagnostics(stats),
                 "error": str(exc),
                 "feasible": False,
                 "maximum_constraint_violation": None,
@@ -661,15 +713,22 @@ class TransferOptimizer:
             np.asarray(solution.value(states[-1]), dtype=float).reshape(7)
             * scales
         )
+        terminal_state_value[:3] += position_origin_km
+        terminal_state_value[3:6] += velocity_origin_km_s
+        target_position_value = (
+            target_state_value[:3] * position_scale + position_origin_km
+        )
+        target_velocity_value = (
+            target_state_value[3:6] * velocity_scale + velocity_origin_km_s
+        )
         terminal_position_residual = float(
             np.linalg.norm(
-                terminal_state_value[:3] - target_state_value[:3] * scales[:3]
+                terminal_state_value[:3] - target_position_value
             )
         )
         terminal_velocity_residual = float(
             np.linalg.norm(
-                terminal_state_value[3:6]
-                - target_state_value[3:6] * scales[3:6]
+                terminal_state_value[3:6] - target_velocity_value
             )
         )
         minimum_mass = min(
@@ -681,6 +740,7 @@ class TransferOptimizer:
             path_checks,
             transfer.force_bodies,
             position_scale,
+            position_origin_km,
             request,
         )
         minimum_distance_margin = min(
@@ -705,6 +765,7 @@ class TransferOptimizer:
             "solver_converged": solver_converged,
             "termination_status": str(stats.get("return_status", "unknown")),
             "iterations": int(stats.get("iter_count", 0)),
+            "final_iteration": self._final_iteration_diagnostics(stats),
             "feasible": feasible,
             "maximum_constraint_violation": maximum_violation,
             "terminal_position_residual_km": terminal_position_residual,
@@ -725,6 +786,8 @@ class TransferOptimizer:
             commands,
             roots,
             position_scale,
+            position_origin_km,
+            velocity_origin_km_s,
             velocity_scale,
             mass_scale,
             duration,
@@ -1064,13 +1127,15 @@ class TransferOptimizer:
         body_positions: dict[str, np.ndarray],
         duration: float,
         scales: np.ndarray,
+        time_scale: float,
+        position_origin_km: np.ndarray,
+        velocity_origin_km_s: np.ndarray,
         thrust_curve: Any,
         isp_curve: Any,
     ) -> Any:
         position_scale = scales[0]
-        velocity_scale = scales[3]
         mass_scale = scales[6]
-        position = position_scale * state[:3]
+        position = ca.DM(position_origin_km) + position_scale * state[:3]
         acceleration = ca.MX.zeros(3, 1)
         for body in transfer.force_bodies:
             relative = position - ca.DM(body_positions[body.key])
@@ -1098,10 +1163,18 @@ class TransferOptimizer:
         mass_flow = -activity * thrust / (
             specific_impulse * STANDARD_GRAVITY_M_S2
         )
+        duration_scaled = duration / time_scale
         return ca.vertcat(
-            duration * velocity_scale / position_scale * state[3:6],
-            duration / velocity_scale * acceleration,
-            duration / mass_scale * mass_flow,
+            duration_scaled
+            * (
+                state[3:6]
+                + ca.DM(velocity_origin_km_s) / scales[3]
+            ),
+            duration_scaled
+            * acceleration
+            * time_scale**2
+            / position_scale,
+            duration_scaled * mass_flow * time_scale / mass_scale,
         )
 
     def _build_trajectory(
@@ -1115,6 +1188,8 @@ class TransferOptimizer:
         commands: list[Any],
         roots: list[float],
         position_scale: float,
+        position_origin_km: np.ndarray,
+        velocity_origin_km_s: np.ndarray,
         velocity_scale: float,
         mass_scale: float,
         duration: float,
@@ -1158,9 +1233,11 @@ class TransferOptimizer:
                         "et_seconds": transfer.start_et + elapsed,
                         "position_km": (
                             state_value[:3] * position_scale
+                            + position_origin_km
                         ).tolist(),
                         "velocity_km_s": (
                             state_value[3:6] * velocity_scale
+                            + velocity_origin_km_s
                         ).tolist(),
                         "mass_kg": float(state_value[6] * mass_scale),
                         "thrust_newtons": activity * performance.thrust_newtons,
@@ -1194,8 +1271,13 @@ class TransferOptimizer:
             {
                 "elapsed_seconds": duration,
                 "et_seconds": transfer.end_et,
-                "position_km": (final_state[:3] * position_scale).tolist(),
-                "velocity_km_s": (final_state[3:6] * velocity_scale).tolist(),
+                "position_km": (
+                    final_state[:3] * position_scale + position_origin_km
+                ).tolist(),
+                "velocity_km_s": (
+                    final_state[3:6] * velocity_scale
+                    + velocity_origin_km_s
+                ).tolist(),
                 "mass_kg": float(final_state[6] * mass_scale),
                 "thrust_newtons": (
                     final_activity * final_performance.thrust_newtons
@@ -1258,6 +1340,7 @@ class TransferOptimizer:
         path_checks: list[tuple[Any, float, dict[str, np.ndarray]]],
         force_bodies: tuple[Body, ...],
         position_scale: float,
+        position_origin_km: np.ndarray,
         request: TransferOptimizationRequest,
     ) -> dict[str, Any]:
         minimum_by_body = {body.key: float("inf") for body in force_bodies}
@@ -1265,6 +1348,7 @@ class TransferOptimizer:
             position = (
                 np.asarray(solution.value(state), dtype=float).reshape(7)[:3]
                 * position_scale
+                + position_origin_km
             )
             for body in force_bodies:
                 distance = float(
@@ -1333,6 +1417,36 @@ class TransferOptimizer:
                 for expression in expressions
             ]
         )
+
+    @staticmethod
+    def _final_iteration_diagnostics(
+        stats: dict[str, Any],
+    ) -> dict[str, float | None]:
+        iteration_stats = stats.get("iterations")
+        if not isinstance(iteration_stats, dict):
+            iteration_stats = {}
+
+        def last_value(name: str) -> float | None:
+            values = iteration_stats.get(name)
+            if values is None:
+                return None
+            try:
+                numeric_values = np.asarray(values, dtype=float).reshape(-1)
+            except (TypeError, ValueError):
+                return None
+            if numeric_values.size == 0 or not isfinite(numeric_values[-1]):
+                return None
+            return float(numeric_values[-1])
+
+        mu = last_value("mu")
+        return {
+            "inf_pr": last_value("inf_pr"),
+            "inf_du": last_value("inf_du"),
+            "objective": last_value("obj"),
+            "lg(mu)": log10(mu) if mu is not None and mu > 0 else None,
+            "alpha_pr": last_value("alpha_pr"),
+            "alpha_du": last_value("alpha_du"),
+        }
 
     @staticmethod
     def _lagrange_values(roots: list[float], point: float) -> list[float]:

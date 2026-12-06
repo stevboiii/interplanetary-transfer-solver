@@ -195,3 +195,31 @@ def test_optimizer_reports_lambert_seed_for_interplanetary_transfer() -> None:
     assert result["initial_guess_attempts"][0]["initial_guess_method"] == (
         "lambert_burn_coast_burn"
     )
+
+
+def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> None:
+    diagnostics = TransferOptimizer._final_iteration_diagnostics(
+        {
+            "iterations": {
+                "inf_pr": [3.0, 0.02],
+                "inf_du": [4.0, 0.03],
+                "obj": [-0.8, -0.9],
+                "mu": [0.1, 0.01],
+                "alpha_pr": [0.5, 0.75],
+                "alpha_du": [0.6, 0.8],
+            }
+        }
+    )
+
+    assert diagnostics == {
+        "inf_pr": 0.02,
+        "inf_du": 0.03,
+        "objective": -0.9,
+        "lg(mu)": pytest.approx(-2.0),
+        "alpha_pr": 0.75,
+        "alpha_du": 0.8,
+    }
+
+
+def test_optimizer_request_defaults_to_2000_iterations() -> None:
+    assert build_request().max_iterations == 2000

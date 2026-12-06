@@ -101,8 +101,8 @@ class FakeVerifier:
 
 
 def test_grid_batches_return_per_point_status_and_verified_metrics() -> None:
-    assert GRID_SIZE == 8
-    assert GRID_POINT_COUNT == 64
+    assert GRID_SIZE == 5
+    assert GRID_POINT_COUNT == 25
 
     optimizer = FakeOptimizer()
     verifier = FakeVerifier()
@@ -130,7 +130,7 @@ def test_grid_batches_return_per_point_status_and_verified_metrics() -> None:
         "2031-01-01T00:00:00Z"
     )
     assert optimizer.optimization_requests[0].arrival_utc == (
-        "2031-01-02T00:00:00Z"
+        "2031-01-02T18:00:00Z"
     )
     assert verifier.preflight_calls == 1
 
@@ -140,14 +140,14 @@ def test_grid_batch_crosses_row_and_finishes_at_grid_boundary() -> None:
     verifier = FakeVerifier()
     service = PorkchopGridService(optimizer, verifier)
 
-    batch = service.run_batch(build_grid_request(batch_offset=7, batch_size=3))
+    batch = service.run_batch(build_grid_request(batch_offset=4, batch_size=3))
 
-    assert [point["flat_index"] for point in batch["points"]] == [7, 8, 9]
+    assert [point["flat_index"] for point in batch["points"]] == [4, 5, 6]
     assert [
         (point["departure_index"], point["arrival_index"])
         for point in batch["points"]
-    ] == [(0, 7), (1, 0), (1, 1)]
-    assert batch["next_offset"] == 10
+    ] == [(0, 4), (1, 0), (1, 1)]
+    assert batch["next_offset"] == 7
     assert batch["complete"] is False
 
     final_batch = service.run_batch(
@@ -185,6 +185,14 @@ def test_failed_grid_point_preserves_ipopt_termination_status() -> None:
             "termination_status": "Search_Direction_Becomes_Too_Small",
             "converged": False,
             "iterations": 250,
+            "final_iteration": {
+                "inf_pr": 0.25,
+                "inf_du": 1.5,
+                "objective": -0.75,
+                "lg(mu)": -2.0,
+                "alpha_pr": 0.5,
+                "alpha_du": 1.0,
+            },
         },
     }
     service = PorkchopGridService(optimizer, FakeVerifier())
@@ -193,6 +201,9 @@ def test_failed_grid_point_preserves_ipopt_termination_status() -> None:
 
     assert batch["points"][0]["solver_diagnostics"]["termination_status"] == (
         "Search_Direction_Becomes_Too_Small"
+    )
+    assert batch["points"][0]["solver_diagnostics"]["final_iteration"] == (
+        optimizer.result["solver"]["final_iteration"]
     )
 
 
@@ -204,7 +215,7 @@ def test_grid_request_requires_increasing_windows() -> None:
         PorkchopGridBatchRequest.model_validate(data)
 
 
-def test_grid_batch_offset_cannot_exceed_64_point_grid() -> None:
+def test_grid_batch_offset_cannot_exceed_25_point_grid() -> None:
     data = build_grid_request().model_dump()
     data["batch_offset"] = GRID_POINT_COUNT
 

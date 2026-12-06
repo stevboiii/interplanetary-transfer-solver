@@ -25,7 +25,7 @@ as the final trajectory solution.
     bodies.
 -   Allow the optimizer to select the arrival phase on the user-defined
     target orbit.
--   Generate an initial 8 × 8 porkchop grid (64 date pairs).
+-   Generate an initial 5 × 5 porkchop grid (25 date pairs).
 -   Allow the user to request an exact optimization for a date pair
     between precomputed grid points.
 -   Display trajectory, thrust arcs, coast intervals, and relevant
@@ -484,7 +484,7 @@ physically verified.
 
 ### 7.1 Initial grid
 
-The initial porkchop plot shall use an 8 × 8 grid (64 points) spanning the
+The initial porkchop plot shall use a 5 × 5 grid (25 points) spanning the
 user-specified departure and arrival time windows. Each grid point
 corresponds to a fixed departure epoch and arrival epoch and requires a
 separate trajectory optimization.
@@ -503,7 +503,8 @@ memory:
 -   Final mass.
 -   Propellant mass consumed.
 -   The optimized trajectory and control history, if available.
--   Relevant solver diagnostics.
+-   Solver termination status and final-iteration IPOPT diagnostics, including
+    primal/dual infeasibility, objective, barrier parameter, and step sizes.
 
 The plot shall display propellant consumption for feasible, successfully
 verified solutions. Infeasible, failed, or unverified solutions shall be
