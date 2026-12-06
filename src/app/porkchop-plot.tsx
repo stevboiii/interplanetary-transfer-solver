@@ -76,6 +76,34 @@ function finalIterationMetric(cell: PorkchopGridCell, name: string) {
     : "—";
 }
 
+function initialGuessMetric(cell: PorkchopGridCell, name: string) {
+  const diagnostics = cell.solverDiagnostics?.initial_guess_diagnostics;
+  if (
+    typeof diagnostics !== "object" ||
+    diagnostics === null ||
+    Array.isArray(diagnostics)
+  ) {
+    return "—";
+  }
+  const value = Reflect.get(diagnostics, name);
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toExponential(3)
+    : "—";
+}
+
+function initialGuessMethod(cell: PorkchopGridCell) {
+  const diagnostics = cell.solverDiagnostics?.initial_guess_diagnostics;
+  if (
+    typeof diagnostics !== "object" ||
+    diagnostics === null ||
+    Array.isArray(diagnostics)
+  ) {
+    return "—";
+  }
+  const method = Reflect.get(diagnostics, "method");
+  return typeof method === "string" ? method : "—";
+}
+
 function describeCell(cell: PorkchopGridCell) {
   const status = cell.status.toUpperCase();
   const terminationStatus = ipoptTerminationStatus(cell);
@@ -244,7 +272,8 @@ export function PorkchopPlot({
           </summary>
           <p className="porkchop-diagnostics-note">
             Final-iteration IPOPT values; objective and infeasibilities use
-            scaled NLP units.
+            scaled NLP units. Initial-guess defects and violations use physical
+            units and are measured before IPOPT changes the seed.
           </p>
           <div className="porkchop-diagnostics-table">
             <table>
@@ -261,6 +290,19 @@ export function PorkchopPlot({
                   <th scope="col">lg(mu)</th>
                   <th scope="col">alpha_pr</th>
                   <th scope="col">alpha_du</th>
+                  <th scope="col">Initial guess</th>
+                  <th scope="col">Max position defect norm (km)</th>
+                  <th scope="col">Max velocity defect norm (km/s)</th>
+                  <th scope="col">Max mass defect (kg)</th>
+                  <th scope="col">Initial position residual norm (km)</th>
+                  <th scope="col">Initial velocity residual norm (km/s)</th>
+                  <th scope="col">Terminal position residual norm (km)</th>
+                  <th scope="col">Terminal velocity residual norm (km/s)</th>
+                  <th scope="col">Thrust direction unit-norm residual</th>
+                  <th scope="col">Activity bound violation</th>
+                  <th scope="col">Command bound violation</th>
+                  <th scope="col">Thrust bound violation (N)</th>
+                  <th scope="col">Dry-mass violation (kg)</th>
                 </tr>
               </thead>
               <tbody>
@@ -281,6 +323,61 @@ export function PorkchopPlot({
                     <td>{finalIterationMetric(cell, "lg(mu)")}</td>
                     <td>{finalIterationMetric(cell, "alpha_pr")}</td>
                     <td>{finalIterationMetric(cell, "alpha_du")}</td>
+                    <td>{initialGuessMethod(cell)}</td>
+                    <td>
+                      {initialGuessMetric(cell, "maximum_position_defect_km")}
+                    </td>
+                    <td>
+                      {initialGuessMetric(cell, "maximum_velocity_defect_km_s")}
+                    </td>
+                    <td>
+                      {initialGuessMetric(cell, "maximum_mass_defect_kg")}
+                    </td>
+                    <td>
+                      {initialGuessMetric(cell, "initial_position_residual_km")}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "initial_velocity_residual_km_s",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(cell, "terminal_position_residual_km")}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "terminal_velocity_residual_km_s",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "maximum_thrust_direction_norm_residual",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "maximum_activity_bound_violation",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "maximum_operating_command_bound_violation",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(
+                        cell,
+                        "maximum_thrust_bound_violation_newtons",
+                      )}
+                    </td>
+                    <td>
+                      {initialGuessMetric(cell, "dry_mass_violation_kg")}
+                    </td>
                   </tr>
                 ))}
               </tbody>

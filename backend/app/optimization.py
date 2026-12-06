@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import degrees, isfinite, log10
-from typing import Any
+from typing import Any, Callable
 
 import casadi as ca
 import numpy as np
@@ -122,6 +122,7 @@ class TransferOptimizer:
                 "path_constraint_samples_per_element": (
                     COLLOCATION_DEGREE + len(PATH_CHECK_FRACTIONS)
                 ),
+                "scaling": solver_attempt["scaling"],
             },
             "solver": {
                 "name": "IPOPT",
@@ -129,6 +130,9 @@ class TransferOptimizer:
                 "converged": solver_attempt["solver_converged"],
                 "iterations": solver_attempt["iterations"],
                 "final_iteration": solver_attempt["final_iteration"],
+                "initial_guess_diagnostics": solver_attempt[
+                    "initial_guess_diagnostics"
+                ],
             },
             "feasibility": {
                 "passed": best is not None,
@@ -451,6 +455,46 @@ class TransferOptimizer:
         end_scaled = scale_state(
             np.concatenate((target_seed, [request.initial_mass_kg]))
         )
+        direction_seed = (
+            transfer.departure_state[3:6] - velocity_origin_km_s
+        ).copy()
+        if guess_index % 2:
+            direction_seed *= -1
+        direction_norm = float(np.linalg.norm(direction_seed))
+        if direction_norm == 0:
+            direction_seed = np.array((1.0, 0.0, 0.0))
+        else:
+            direction_seed /= direction_norm
+        activity_seed = (0.02, 0.15, 0.4)[guess_index % 3]
+        initial_guess_diagnostics = self._initial_guess_diagnostics(
+            request,
+            transfer,
+            initial_guess_method,
+            lambert_seed,
+            target_seed,
+            phase_seed,
+            target_semimajor_axis,
+            element_count,
+            roots,
+            coefficients,
+            direction_seed,
+            activity_seed,
+            body_positions_at,
+        )
+        scaling = {
+            "length_scale_km": position_scale,
+            "time_scale_seconds": time_scale,
+            "velocity_scale_km_s": velocity_scale,
+            "mass_scale_kg": mass_scale,
+            "state_coordinates": (
+                "r_hat=(r-r0)/L, v_hat=(v-v0)/(L/T), m_hat=m/M"
+            ),
+            "objective": "-final_mass / initial_mass",
+            "constraint_residuals": (
+                "dimensionless: scaled dynamics and boundaries, "
+                "distance/L, mass/M, and unitless control bounds"
+            ),
+        }
 
         opti = ca.Opti()
         states = [opti.variable(7) for _ in range(element_count + 1)]
@@ -602,15 +646,6 @@ class TransferOptimizer:
         opti.subject_to(ca.vertcat(*inequalities) >= 0)
         opti.minimize(-states[-1][6])
 
-        direction_seed = transfer.departure_state[3:6].copy()
-        if guess_index % 2:
-            direction_seed *= -1
-        direction_norm = float(np.linalg.norm(direction_seed))
-        if direction_norm == 0:
-            direction_seed = np.array((1.0, 0.0, 0.0))
-        else:
-            direction_seed /= direction_norm
-        activity_seed = (0.02, 0.15, 0.4)[guess_index % 3]
         opti.set_initial(arrival_phase, phase_seed)
         for node_index, state in enumerate(states):
             fraction = node_index / element_count
@@ -683,6 +718,8 @@ class TransferOptimizer:
                 ),
                 "iterations": int(stats.get("iter_count", 0)),
                 "final_iteration": self._final_iteration_diagnostics(stats),
+                "initial_guess_diagnostics": initial_guess_diagnostics,
+                "scaling": scaling,
                 "error": str(exc),
                 "feasible": False,
                 "maximum_constraint_violation": None,
@@ -766,6 +803,8 @@ class TransferOptimizer:
             "termination_status": str(stats.get("return_status", "unknown")),
             "iterations": int(stats.get("iter_count", 0)),
             "final_iteration": self._final_iteration_diagnostics(stats),
+            "initial_guess_diagnostics": initial_guess_diagnostics,
+            "scaling": scaling,
             "feasible": feasible,
             "maximum_constraint_violation": maximum_violation,
             "terminal_position_residual_km": terminal_position_residual,
@@ -813,6 +852,204 @@ class TransferOptimizer:
             "control_history": control_history,
         }
         return candidate, attempt
+
+    def _initial_guess_diagnostics(
+        self,
+        request: TransferOptimizationRequest,
+        transfer: PreparedTransfer,
+        method: str,
+        lambert_seed: LambertCollocationSeed | None,
+        target_seed: np.ndarray,
+        arrival_phase: float,
+        target_semimajor_axis: float,
+        element_count: int,
+        roots: list[float],
+        coefficients: np.ndarray,
+        fallback_direction: np.ndarray,
+        fallback_activity: float,
+        body_positions_at: Callable[[float], dict[str, np.ndarray]],
+    ) -> dict[str, Any]:
+        duration = transfer.end_et - transfer.start_et
+        target_state = np.concatenate(
+            (target_seed, [request.initial_mass_kg])
+        )
+
+        def state_at(normalized_time: float) -> np.ndarray:
+            time_key = round(float(normalized_time), 14)
+            if lambert_seed is not None:
+                return lambert_seed.states_by_time[time_key]
+            start_state = transfer.departure_state
+            return (
+                (1.0 - normalized_time) * start_state
+                + normalized_time * target_state
+            )
+
+        def control_at(element: int) -> tuple[np.ndarray, float, float | None]:
+            if lambert_seed is not None:
+                direction = lambert_seed.directions[element]
+                activity = lambert_seed.activities[element]
+                command = (
+                    lambert_seed.commands[element]
+                    if isinstance(
+                        transfer.propulsion,
+                        VariablePerformanceEngine,
+                    )
+                    else None
+                )
+                return direction, activity, command
+            command = (
+                0.5
+                if isinstance(transfer.propulsion, VariablePerformanceEngine)
+                else None
+            )
+            return fallback_direction, fallback_activity, command
+
+        maximum_position_defect = 0.0
+        maximum_velocity_defect = 0.0
+        maximum_mass_defect = 0.0
+        maximum_thrust_violation = 0.0
+        maximum_direction_norm_residual = 0.0
+        maximum_activity_violation = 0.0
+        maximum_command_violation = 0.0
+        minimum_mass = float("inf")
+        for element in range(element_count):
+            element_start = element / element_count
+            node_states = [
+                state_at(element_start),
+                *(
+                    state_at(
+                        (element + roots[collocation_index]) / element_count
+                    )
+                    for collocation_index in range(1, len(roots))
+                ),
+            ]
+            direction, activity, command = control_at(element)
+            maximum_direction_norm_residual = max(
+                maximum_direction_norm_residual,
+                abs(float(np.linalg.norm(direction)) - 1.0),
+            )
+            performance = transfer.propulsion.operating_point(command)
+            maximum_activity_violation = max(
+                maximum_activity_violation,
+                max(0.0, -activity, activity - 1.0),
+            )
+            if command is not None:
+                maximum_command_violation = max(
+                    maximum_command_violation,
+                    max(0.0, -command, command - 1.0),
+                )
+            maximum_thrust_violation = max(
+                maximum_thrust_violation,
+                max(
+                    0.0,
+                    activity * performance.thrust_newtons
+                    - performance.thrust_newtons,
+                    -activity * performance.thrust_newtons,
+                ),
+            )
+
+            for collocation_index in range(1, len(roots)):
+                normalized_time = (
+                    element + roots[collocation_index]
+                ) / element_count
+                collocation_state = node_states[collocation_index]
+                polynomial_derivative = sum(
+                    (
+                        coefficients[node_index, collocation_index]
+                        * node_states[node_index]
+                        for node_index in range(len(roots))
+                    ),
+                    np.zeros(7),
+                )
+                position = collocation_state[:3]
+                acceleration = np.zeros(3)
+                body_positions = body_positions_at(normalized_time)
+                for body in transfer.force_bodies:
+                    relative = position - body_positions[body.key]
+                    distance_squared = float(np.dot(relative, relative)) + 1e-12
+                    acceleration -= (
+                        body.gravitational_parameter_km3_s2
+                        * relative
+                        / (distance_squared * np.sqrt(distance_squared))
+                    )
+                acceleration += (
+                    activity
+                    * performance.thrust_newtons
+                    / (collocation_state[6] * 1000.0)
+                    * direction
+                )
+                mass_flow = -activity * performance.thrust_newtons / (
+                    performance.specific_impulse_seconds
+                    * STANDARD_GRAVITY_M_S2
+                )
+                physical_derivative = np.concatenate(
+                    (
+                        collocation_state[3:6],
+                        acceleration,
+                        [mass_flow],
+                    )
+                )
+                defect = (
+                    duration / element_count * physical_derivative
+                    - polynomial_derivative
+                )
+                maximum_position_defect = max(
+                    maximum_position_defect,
+                    float(np.linalg.norm(defect[:3])),
+                )
+                maximum_velocity_defect = max(
+                    maximum_velocity_defect,
+                    float(np.linalg.norm(defect[3:6])),
+                )
+                maximum_mass_defect = max(
+                    maximum_mass_defect,
+                    abs(float(defect[6])),
+                )
+                minimum_mass = min(minimum_mass, float(collocation_state[6]))
+
+        initial_state = state_at(0.0)
+        terminal_state = state_at(1.0)
+        target_at_phase = self.target_state_numeric(
+            transfer,
+            target_semimajor_axis,
+            arrival_phase,
+        )
+        minimum_mass = min(
+            minimum_mass,
+            *(
+                float(state_at(index / element_count)[6])
+                for index in range(element_count + 1)
+            ),
+        )
+        return {
+            "method": method,
+            "maximum_position_defect_km": maximum_position_defect,
+            "maximum_velocity_defect_km_s": maximum_velocity_defect,
+            "maximum_mass_defect_kg": maximum_mass_defect,
+            "initial_position_residual_km": float(
+                np.linalg.norm(initial_state[:3] - transfer.departure_state[:3])
+            ),
+            "initial_velocity_residual_km_s": float(
+                np.linalg.norm(initial_state[3:6] - transfer.departure_state[3:6])
+            ),
+            "terminal_position_residual_km": float(
+                np.linalg.norm(terminal_state[:3] - target_at_phase[:3])
+            ),
+            "terminal_velocity_residual_km_s": float(
+                np.linalg.norm(terminal_state[3:6] - target_at_phase[3:6])
+            ),
+            "maximum_thrust_bound_violation_newtons": maximum_thrust_violation,
+            "maximum_thrust_direction_norm_residual": (
+                maximum_direction_norm_residual
+            ),
+            "maximum_activity_bound_violation": maximum_activity_violation,
+            "maximum_operating_command_bound_violation": maximum_command_violation,
+            "dry_mass_violation_kg": max(
+                0.0,
+                request.dry_mass_kg - minimum_mass,
+            ),
+            "minimum_seed_mass_kg": minimum_mass,
+        }
 
     def _build_lambert_collocation_seed(
         self,

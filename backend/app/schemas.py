@@ -177,7 +177,7 @@ class TransferOptimizationRequest(BaseModel):
     )
     mesh_elements: int = Field(default=12, ge=2, le=40)
     initial_guess_count: int = Field(default=1, ge=1, le=3)
-    max_iterations: int = Field(default=2000, ge=100, le=5000)
+    max_iterations: int = Field(default=5000, ge=100, le=5000)
     body_min_distance_factor: float = Field(default=1.1, ge=1)
     sun_min_distance_factor: float = Field(default=25, ge=1)
 

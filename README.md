@@ -68,12 +68,19 @@ If the Lambert seed cannot be built, the solver reports that it used the
 legacy linear fallback.
 
 `mesh_elements`, `initial_guess_count`, and `max_iterations` control the
-internal solve effort; `max_iterations` defaults to 2,000 (maximum 5,000).
+internal solve effort; `max_iterations` defaults to 5,000 (maximum 5,000).
 The collocation state uses coordinates translated by the departure body's
 state at departure. Interplanetary solves use 1 AU for length and
 `sqrt(AU^3 / mu_sun)` for time; same-body solves use the larger configured
 orbital radius and the central body's gravitational parameter. Velocity uses
 the corresponding length/time scale and mass uses initial spacecraft mass.
+States are `r_hat=(r-r0)/L`, `v_hat=(v-v0)/(L/T)`, and `m_hat=m/M`;
+the objective is `-m_hat_final`. Boundary and collocation residuals use the
+scaled states, path-clearance residuals divide by `L`, dry-mass residuals divide
+by `M`, and control constraints are unitless. The optimizer response reports
+these scales. Its initial-guess diagnostics report physical-unit Radau defects,
+endpoint residuals, thrust-bound violations, and dry-mass violations before
+IPOPT changes the seed.
 IPOPT's final-iteration diagnostics
 (`inf_pr`, `inf_du`, objective, `lg(mu)`, `alpha_pr`, and `alpha_du`) are
 returned with the solver result; objective and infeasibilities are in the

@@ -193,6 +193,10 @@ def test_failed_grid_point_preserves_ipopt_termination_status() -> None:
                 "alpha_pr": 0.5,
                 "alpha_du": 1.0,
             },
+            "initial_guess_diagnostics": {
+                "maximum_position_defect_km": 123.0,
+                "dry_mass_violation_kg": 0.0,
+            },
         },
     }
     service = PorkchopGridService(optimizer, FakeVerifier())
@@ -205,6 +209,9 @@ def test_failed_grid_point_preserves_ipopt_termination_status() -> None:
     assert batch["points"][0]["solver_diagnostics"]["final_iteration"] == (
         optimizer.result["solver"]["final_iteration"]
     )
+    assert batch["points"][0]["solver_diagnostics"][
+        "initial_guess_diagnostics"
+    ] == optimizer.result["solver"]["initial_guess_diagnostics"]
 
 
 def test_grid_request_requires_increasing_windows() -> None:

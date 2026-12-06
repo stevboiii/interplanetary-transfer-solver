@@ -195,6 +195,38 @@ def test_optimizer_reports_lambert_seed_for_interplanetary_transfer() -> None:
     assert result["initial_guess_attempts"][0]["initial_guess_method"] == (
         "lambert_burn_coast_burn"
     )
+    diagnostics = result["solver"]["initial_guess_diagnostics"]
+    assert diagnostics["method"] == "lambert_burn_coast_burn"
+    assert diagnostics["maximum_position_defect_km"] >= 0
+    assert diagnostics["maximum_velocity_defect_km_s"] >= 0
+    assert diagnostics["maximum_mass_defect_kg"] >= 0
+    assert diagnostics["initial_position_residual_km"] == pytest.approx(0)
+    assert diagnostics["initial_velocity_residual_km_s"] == pytest.approx(0)
+    assert diagnostics["terminal_position_residual_km"] < 1e-6
+    assert diagnostics["terminal_velocity_residual_km_s"] < 1e-9
+    assert diagnostics["maximum_thrust_bound_violation_newtons"] == 0
+    assert diagnostics["dry_mass_violation_kg"] == 0
+    assert result["optimizer"]["scaling"] == {
+        "length_scale_km": pytest.approx(149597870.7),
+        "time_scale_seconds": pytest.approx(
+            math.sqrt(
+                149597870.7**3 / SUN.gravitational_parameter_km3_s2
+            )
+        ),
+        "velocity_scale_km_s": pytest.approx(
+            149597870.7
+            / math.sqrt(
+                149597870.7**3 / SUN.gravitational_parameter_km3_s2
+            )
+        ),
+        "mass_scale_kg": 1000,
+        "state_coordinates": "r_hat=(r-r0)/L, v_hat=(v-v0)/(L/T), m_hat=m/M",
+        "objective": "-final_mass / initial_mass",
+        "constraint_residuals": (
+            "dimensionless: scaled dynamics and boundaries, "
+            "distance/L, mass/M, and unitless control bounds"
+        ),
+    }
 
 
 def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> None:
@@ -221,5 +253,5 @@ def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> No
     }
 
 
-def test_optimizer_request_defaults_to_2000_iterations() -> None:
-    assert build_request().max_iterations == 2000
+def test_optimizer_request_defaults_to_5000_iterations() -> None:
+    assert build_request().max_iterations == 5000
