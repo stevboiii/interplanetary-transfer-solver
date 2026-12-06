@@ -209,6 +209,13 @@ class TransferOptimizer:
 
         departure_body = self.ephemeris.get_body(request.departure_body)
         arrival_body = self.ephemeris.get_body(request.arrival_body)
+        if (
+            departure_body.key != arrival_body.key
+            and "sun" not in {body_key.lower() for body_key in request.force_bodies}
+        ):
+            raise ValueError(
+                "The Sun must be included in force_bodies for interplanetary transfers"
+            )
         configured_bodies = [
             self.ephemeris.get_body(body_key) for body_key in request.force_bodies
         ]
@@ -571,6 +578,11 @@ class TransferOptimizer:
             body_positions = body_positions_at(normalized_time)
             path_checks.append((state, normalized_time, body_positions))
             for body in transfer.force_bodies:
+                if (
+                    (body.key == transfer.departure_body.key and normalized_time == 0.0)
+                    or (body.key == transfer.arrival_body.key and normalized_time == 1.0)
+                ):
+                    continue
                 safety_factor = (
                     request.sun_min_distance_factor
                     if body.key == "sun"
@@ -907,6 +919,11 @@ class TransferOptimizer:
         maximum_position_defect = 0.0
         maximum_velocity_defect = 0.0
         maximum_mass_defect = 0.0
+        defect_locations: dict[str, dict[str, Any] | None] = {
+            "position": None,
+            "velocity": None,
+            "mass": None,
+        }
         maximum_thrust_violation = 0.0
         maximum_direction_norm_residual = 0.0
         maximum_activity_violation = 0.0
@@ -993,18 +1010,30 @@ class TransferOptimizer:
                     duration / element_count * physical_derivative
                     - polynomial_derivative
                 )
-                maximum_position_defect = max(
-                    maximum_position_defect,
-                    float(np.linalg.norm(defect[:3])),
-                )
-                maximum_velocity_defect = max(
-                    maximum_velocity_defect,
-                    float(np.linalg.norm(defect[3:6])),
-                )
-                maximum_mass_defect = max(
-                    maximum_mass_defect,
-                    abs(float(defect[6])),
-                )
+                position_defect = float(np.linalg.norm(defect[:3]))
+                velocity_defect = float(np.linalg.norm(defect[3:6]))
+                mass_defect = abs(float(defect[6]))
+                if position_defect > maximum_position_defect:
+                    maximum_position_defect = position_defect
+                    defect_locations["position"] = {
+                        "element": element,
+                        "collocation_point": collocation_index,
+                        "component": f"r{int(np.argmax(np.abs(defect[:3])))}",
+                    }
+                if velocity_defect > maximum_velocity_defect:
+                    maximum_velocity_defect = velocity_defect
+                    defect_locations["velocity"] = {
+                        "element": element,
+                        "collocation_point": collocation_index,
+                        "component": f"v{int(np.argmax(np.abs(defect[3:6])))}",
+                    }
+                if mass_defect > maximum_mass_defect:
+                    maximum_mass_defect = mass_defect
+                    defect_locations["mass"] = {
+                        "element": element,
+                        "collocation_point": collocation_index,
+                        "component": "mass",
+                    }
                 minimum_mass = min(minimum_mass, float(collocation_state[6]))
 
         initial_state = state_at(0.0)
@@ -1026,6 +1055,7 @@ class TransferOptimizer:
             "maximum_position_defect_km": maximum_position_defect,
             "maximum_velocity_defect_km_s": maximum_velocity_defect,
             "maximum_mass_defect_kg": maximum_mass_defect,
+            "maximum_defect_location": defect_locations,
             "initial_position_residual_km": float(
                 np.linalg.norm(initial_state[:3] - transfer.departure_state[:3])
             ),
@@ -1581,13 +1611,20 @@ class TransferOptimizer:
         request: TransferOptimizationRequest,
     ) -> dict[str, Any]:
         minimum_by_body = {body.key: float("inf") for body in force_bodies}
-        for state, _, body_positions in path_checks:
+        for state, normalized_time, body_positions in path_checks:
             position = (
                 np.asarray(solution.value(state), dtype=float).reshape(7)[:3]
                 * position_scale
                 + position_origin_km
             )
             for body in force_bodies:
+                if (
+                    (body.key == self.ephemeris.get_body(request.departure_body).key
+                     and normalized_time == 0.0)
+                    or (body.key == self.ephemeris.get_body(request.arrival_body).key
+                        and normalized_time == 1.0)
+                ):
+                    continue
                 distance = float(
                     np.linalg.norm(position - body_positions[body.key])
                 )

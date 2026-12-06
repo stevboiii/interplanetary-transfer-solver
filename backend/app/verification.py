@@ -201,6 +201,13 @@ class TrajectoryVerifier:
             spacecraft_position_km = state[:3] / 1000.0
             epoch = transfer.start_et + float(elapsed)
             for body in transfer.force_bodies:
+                at_departure = abs(float(elapsed)) <= 1e-9
+                at_arrival = abs(float(elapsed) - duration) <= 1e-9
+                if (
+                    (body.key == transfer.departure_body.key and at_departure)
+                    or (body.key == transfer.arrival_body.key and at_arrival)
+                ):
+                    continue
                 body_position_km = np.asarray(
                     self.ephemeris.state_at_et(epoch, body.key)["position_km"],
                     dtype=float,
