@@ -215,7 +215,14 @@ function parseGridBatch(value: unknown): PorkchopBatchResult {
     typeof value.next_offset !== "number" ||
     typeof value.complete !== "boolean"
   ) {
-    throw new Error("The backend returned inconsistent grid dimensions.");
+    throw new Error(
+      `Grid API version mismatch: this UI expects ${gridSize} × ${gridSize} (${totalGridPoints} points), ` +
+        `but the backend returned grid_size=${String(value.grid_size)}, ` +
+        `total_points=${String(value.total_points)}, ` +
+        `batch_offset=${String(value.batch_offset)}, ` +
+        `next_offset=${String(value.next_offset)}. Restart or redeploy the backend ` +
+        "from the same project revision as this UI.",
+    );
   }
   return {
     grid_size: value.grid_size,
