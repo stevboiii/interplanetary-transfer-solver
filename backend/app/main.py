@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
 from app.optimization import TransferOptimizer
@@ -288,7 +289,10 @@ def get_app() -> FastAPI:
         request: PorkchopGridBatchRequest,
     ) -> dict[str, Any]:
         try:
-            return porkchop_grid.run_batch(request)
+            # Optimization and trajectory verification are CPU-bound and
+            # synchronous. Keep them off the event loop so health checks and
+            # unrelated requests can still be served while a grid point runs.
+            return await run_in_threadpool(porkchop_grid.run_batch, request)
         except KeyError as exc:
             return JSONResponse(status_code=404, content={"detail": str(exc)})
         except (ValueError, TypeError) as exc:
