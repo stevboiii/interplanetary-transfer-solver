@@ -96,11 +96,8 @@ For a constant-performance engine, the user shall provide:
 -   Thrust magnitude.
 -   Specific impulse.
 
-The engine may also be turned off to permit coast intervals.
-
-Thrust and specific impulse shall be treated as fixed engine properties
-for this model; the optimizer controls thrust direction and whether the
-engine is operating, subject to the specified limits.
+The physical and optimization interpretation of these inputs is defined
+in the authoritative formulation document referenced in Section 6.
 
 ### 3.3 Variable-performance engine
 
@@ -114,29 +111,11 @@ an operating parameter such as power or throttle. The input format shall
 preserve this ordering and validate that values are physically
 meaningful.
 
-**Initial implementation assumption:** The engine is capable of
-operating continuously between the supplied operating points. The engine
-model shall interpolate thrust and specific impulse as functions of a
-normalized continuous operating command `u`, where `u` selects a
-position along the supplied performance curve. The optimizer shall
-determine `u` independently at each control interval, together with
-thrust direction and engine on/off state. The same operating command
-shall determine both thrust and specific impulse; they shall not be
-optimized independently.
-
-The interpolation method shall be documented and deterministic.
-Piecewise-linear interpolation is an acceptable initial implementation.
-Values outside the supplied operating range shall not be extrapolated
-unless explicitly supported by the engine model.
-
-This continuous interpolation assumption must be stated in the UI and
-documentation. If the real engine only supports a finite set of discrete
-operating modes, interpolation between modes may not represent
-physically achievable operation. Support for truly discrete engine modes
-shall therefore be treated as a later extension requiring mode
-enumeration or a mixed-integer optimization method. IPOPT alone shall
-not be described as directly optimizing categorical/discrete engine-mode
-choices.
+The mathematical treatment of the performance curve and its limits is
+defined in the authoritative formulation document referenced in
+Section 6. The UI and user documentation shall clearly communicate the
+engine behavior supported by the implementation. Truly discrete engine
+modes are a future extension.
 
 ### 3.4 Initial and target orbits
 
@@ -164,10 +143,10 @@ The target orbit input shall include:
 -   Argument of periapsis.
 
 **The user shall not be required to provide an arrival true anomaly or
-arrival orbital phase.** The optimizer shall select the arrival phase
-that satisfies the terminal orbit-matching conditions and best achieves
-the optimization objective. If an arrival phase is supplied in a future
-version, it may be offered as an optional constraint.
+arrival orbital phase.** The optimizer's treatment of arrival phase is
+defined in the authoritative formulation document referenced in
+Section 6. If an arrival phase is supplied in a future version, it may
+be offered as an optional input.
 
 For non-spherical bodies, the meaning and source of the reference
 surface radius shall be documented. The application shall convert
@@ -177,10 +156,9 @@ a spherical reference radius unless a more detailed shape model is
 implemented.
 
 The initial orbit's departure phase must be defined. If the user does
-not supply an initial true anomaly, the application shall either request
-one or explicitly make it an optimization variable. The initial
-implementation should use a user-specified initial true anomaly so that
-the departure state is fully determined for each departure epoch.
+not supply an initial true anomaly, the application shall request one.
+The initial implementation requires a user-specified value so the
+departure orbit is fully configured for each departure epoch.
 
 ### 3.5 Departure and arrival bodies
 
@@ -236,237 +214,39 @@ representation.
 -   Validate that all requested epochs are covered by the loaded kernels
     before starting an optimization.
 
-## 5. Astrodynamics and Spacecraft Dynamics
+## 5. Supported Body Catalogue
 
-### 5.1 Reference frame
+The initial catalogue and display scope includes the Sun and major
+planets; Earth's Moon; Mars's Phobos and Deimos; Jupiter's Io, Europa,
+Ganymede, and Callisto; Saturn's Mimas, Enceladus, Tethys, Dione, Rhea,
+Titan, and Iapetus; Uranus's Miranda, Ariel, Umbriel, Titania, and
+Oberon; Neptune's Triton; Pluto and Charon; and Vesta, Ceres, Pallas,
+Psyche, Haumea, Makemake, and Eris.
 
-All spacecraft states used by the optimizer shall be represented in a
-common solar-system barycentric inertial Cartesian reference frame, with
-a consistent orientation such as J2000. Celestial-body ephemerides shall
-be obtained in the same compatible origin and orientation.
-
-User-specified orbital elements are body-centered. The application shall
-convert the initial and target orbit states into the common barycentric
-frame by combining the body-centered position and velocity with the
-corresponding body's barycentric position and velocity at the relevant
-epoch.
-
-The implementation shall document the precise SPICE frame and origin
-identifiers used and verify that transformations are consistent.
-
-### 5.2 Spacecraft state
-
-The propagated spacecraft state shall include:
-
--   Barycentric Cartesian position.
--   Barycentric Cartesian velocity.
--   Spacecraft mass.
-
-### 5.3 Gravitational dynamics
-
-The spacecraft acceleration shall include the gravitational acceleration
-of all bodies in the configured force model. The initial force model
-should include the Sun and major planets, with relevant moons and
-selected minor bodies included according to the mission and validated
-data availability.
-
-For a body with gravitational parameter `mu_i` and barycentric position
-`r_i(t)`, its point-mass acceleration contribution is:
-
-`a_i = -mu_i * (r_sc - r_i(t)) / |r_sc - r_i(t)|^3`
-
-The total gravitational acceleration is the sum of the configured body's
-contributions. The implementation shall consistently define whether the
-chosen origin and ephemeris states require any additional indirect
-terms; it shall not mix equations for different reference-frame
-formulations.
-
-### 5.4 Propulsion dynamics
-
-The thrust acceleration shall be:
-
-`a_T = (T / m) * u_hat`
-
-where `T` is thrust magnitude, `m` is current spacecraft mass, and
-`u_hat` is the unit thrust-direction vector.
-
-For a chemical or electric engine using effective specific impulse
-`Isp`, mass depletion shall be modeled as:
-
-`dm/dt = -T / (Isp * g0)`
-
-where `g0` is standard gravitational acceleration.
-
-When the engine is off, thrust and propellant mass flow shall be zero.
-
-The optimizer shall enforce engine operating limits and dry-mass limits.
-If future engine models depend on available electrical power, thermal
-state, or other spacecraft state variables, those dependencies shall be
-added explicitly rather than allowing the optimizer to request
-physically unavailable performance.
-
-### 5.5 Configured bodies
-
-For now, the configured bodies shall be the following:
-    The Sun (Physics always simulated, always appears in 3D display, never selectable as destination)
-    Mercury (Physics always simulated, always appears in 3D display)
-    Venus (Physics always simulated, always appears in 3D display)
-    Earth (Physics always simulated, always appears in 3D display)
-        The Moon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Mars (Physics always simulated, always appears in 3D display)
-        Phobos (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Deimos (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Vesta (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Ceres (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Pallas (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Psyche (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Jupiter (Physics always simulated, always appears in 3D display)
-        Io (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Europa (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Ganymede (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Callisto (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Saturn (Physics always simulated, always appears in 3D display)
-        Mimas (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Enceladus (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Tethys (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Dione (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Rhea (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Titan (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Iapetus (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Uranus (Physics always simulated, always appears in 3D display)
-        Miranda (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Ariel (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Umbriel (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Titania (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-        Oberon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Neptune (Physics always simulated, always appears in 3D display)
-        Triton (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Pluto (Minor body, physics only simulated, only appears in 3D display when itself or one of its moons is departure or arrival body)
-        Charon (Physics only simulated, only appears in 3D display when parent or the planetary system's moons is departure or arrival body)
-    Haumea (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Makemake (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
-    Eris (Minor body, physics only simulated, only appears in 3D display when itself is departure or arrival body)
+The Sun and major planets shall appear in the system overview. Moons
+shall be shown when their planetary system is relevant to the selected
+mission, and minor bodies shall be shown when selected. These are
+catalogue and visualization requirements only; force-model participation
+is defined by the authoritative formulation document referenced in
+Section 6.
 
 ## 6. Trajectory Optimization
 
-### 6.1 Method
+### 6.1 Authoritative formulation
 
-The application shall formulate each transfer as a finite-thrust
-optimal-control problem and convert it into a nonlinear programming
-(NLP) problem using direct collocation.
+The complete technical specification for the transfer optimization is
+the [finite-thrust n-body optimization formulation](./finite_thrust_nbody_optimization_formulation.md).
+That document is the single source of truth for the mathematical model,
+solver transcription, scaling, initialization, and related technical
+decisions. This development plan intentionally does not repeat those
+formulation details.
 
-The transfer interval shall be divided into finite elements. The
-spacecraft state and propulsion controls shall be represented at the
-collocation nodes. Collocation constraints shall enforce consistency
-with the continuous spacecraft equations of motion.
+Implementation, debugging, or changes that affect the optimization
+model shall consult and update the formulation document. Any necessary
+implementation-specific deviation shall be recorded there rather than
+duplicated here.
 
-CasADi shall formulate the dynamics and optimization problem and
-calculate derivatives. IPOPT shall solve the resulting continuous NLP.
-
-The collocation scheme, polynomial degree, mesh size, and
-integration/defect tolerances shall be configurable internally and may
-be exposed as advanced settings after the basic implementation is
-validated.
-
-### 6.2 Decision variables
-
-For each fixed departure epoch and arrival epoch, the optimizer shall
-determine:
-
--   Spacecraft position, velocity, and mass throughout the transfer.
--   Thrust direction throughout the transfer.
--   Engine on/off or coast control.
--   For a variable-performance engine, the continuous operating command
-    along the interpolated performance curve at each control interval.
--   Arrival orbital phase on the user-defined target orbit.
-
-The optimizer shall not optimize thrust and specific impulse as
-unrelated free variables when the engine model couples them.
-
-### 6.3 Objective
-
-The primary objective shall be to maximize final spacecraft mass. For
-fixed initial mass, this is equivalent to minimizing propellant
-consumption.
-
-The porkchop plot shall display propellant mass consumed:
-
-`propellant_consumed = initial_mass - final_mass`
-
-Any characteristic delta-v value displayed in trajectory details must
-have a clearly documented definition. It shall not be presented as
-though it were necessarily equivalent to impulsive-transfer delta-v.
-
-### 6.4 Boundary conditions
-
-At departure, the spacecraft's position and velocity shall match the
-user-defined initial orbit at the selected departure epoch and specified
-initial orbital phase.
-
-At arrival, the spacecraft's position and velocity shall match a point
-on the user-defined target orbit around the arrival body at the selected
-arrival epoch. The optimizer shall choose the target-orbit phase. The
-terminal state shall be converted to the common barycentric frame using
-the arrival body's ephemeris state.
-
-The target orbit is an osculating orbit defined at the encounter epoch
-unless a more advanced perturbed-orbit targeting model is implemented.
-The initial version shall document this limitation.
-
-### 6.5 Constraints
-
-The optimizer shall enforce:
-
--   Spacecraft equations of motion, including configured n-body gravity
-    and finite-thrust acceleration.
--   Departure position and velocity boundary conditions.
--   Arrival position and velocity matching to the target orbit at an
-    optimizer-selected phase.
--   Spacecraft mass greater than or equal to dry mass throughout the
-    transfer.
--   Engine operating command, thrust, throttle, and power limits.
--   Minimum permitted distance from relevant celestial bodies.
--   Any additional mission constraints explicitly supplied by the user.
-
-The minimum-distance constraint shall be defined as a body's
-physical/reference radius multiplied by a safety factor. The initial
-specification uses 1.10 times the body's radius for ordinary bodies and
-25.0 times the Sun's radius. These factors shall be configurable in the
-model and documented. The collision-avoidance check must account for the
-trajectory between collocation nodes, not merely check the nodes
-themselves; the implementation shall use suitable path-constraint
-enforcement and/or independent dense trajectory checking.
-
-### 6.6 Initial guesses and convergence
-
-For each fixed date pair, the optimizer shall use a physics-informed
-initial guess based on a zero-revolution, short-way Lambert transfer
-between the departure and arrival body-center positions at the selected
-epochs. Solve the Lambert problem in a heliocentric inertial frame, then
-express its sampled states in the common barycentric frame used by the
-n-body dynamics. This Lambert arc is a reference for initialization only;
-it shall not constrain the final finite-thrust trajectory.
-
-Construct the initial spacecraft state history around the Lambert
-reference while satisfying the actual departure-orbit and target-orbit
-boundary states. Use the Lambert arrival velocity to select an initial
-arrival-orbit phase, but leave that phase free for the optimizer to
-change.
-
-Initialize the control history with a departure burn, an intervening
-coast, and an arrival burn. Approximate the burn directions using the
-velocity changes between the Lambert reference and the corresponding
-orbit boundary states. Estimate burn intervals and engine operating
-commands from those velocity changes and the configured propulsion
-model. Integrate the assumed thrust history to initialize spacecraft
-mass consistently: mass flow shall follow the selected thrust and
-specific impulse during burns and be zero during coast. The optimizer
-shall remain free to adjust the state and controls.
-
-If a Lambert reference cannot be constructed, any fallback initial guess
-must be identified explicitly in diagnostics; the optimizer shall not
-silently claim that a Lambert-based seed was used. Multiple initial
-guesses may be used for difficult problems where practical.
+### 6.2 Result reporting
 
 For each result, record:
 
@@ -475,7 +255,8 @@ For each result, record:
 -   Whether the solution satisfies feasibility tolerances.
 -   Whether independent verification passed.
 -   Final mass and propellant consumption.
--   Constraint residuals and relevant solver diagnostics.
+-   Solver and seed diagnostics as specified by the formulation
+    document.
 
 A solver success flag alone shall not mean that a trajectory is
 physically verified.
@@ -533,11 +314,9 @@ When the user selects such a point:
     arrival epochs.
 2.  Identify the nearest successful, feasible grid-point solution or a
     suitable set of nearby solutions.
-3.  Use the selected nearby solution as an initial guess for the
-    exact-date optimization. If practical, interpolate neighboring
-    state/control histories to construct a better initial guess, while
-    ensuring the resulting guess is consistent with the new boundary
-    epochs.
+3.  Use a suitable nearby result only as an optional warm-start input.
+    The construction and handling of optimizer initial guesses are
+    governed by the formulation document referenced in Section 6.
 4.  Run a new optimization with the selected departure and arrival
     epochs fixed exactly.
 5.  Independently verify the resulting trajectory.
@@ -570,15 +349,8 @@ queue is required initially.
 ## 8. Independent Trajectory Verification
 
 Optimized trajectories shall be independently propagated using TudatPy.
-
-The CasADi optimization model and TudatPy verification model shall use
-consistent:
-
--   Gravitational parameters.
--   Ephemeris kernels and body states.
--   Reference frames and coordinate transformations.
--   Propulsion performance curves and mass-flow equations.
--   Initial conditions and control histories.
+The verification configuration and interpretation shall follow the
+authoritative formulation document referenced in Section 6.
 
 Verification shall compare the independent propagation against the
 optimized trajectory and assess terminal position, terminal velocity,
@@ -694,8 +466,7 @@ promoted into scope:
 -   Additional departure/arrival bodies and ephemeris coverage.
 -   More detailed spacecraft and orbital input options.
 -   Higher-resolution porkchop grids and adaptive mesh refinement.
--   True discrete engine-mode optimization using mode enumeration or
-    mixed-integer methods.
+-   Support for truly discrete engine modes.
 -   More detailed power-system, thermal, and engine operating
     constraints.
 -   Additional optimization objectives and trajectory comparison.
@@ -706,21 +477,14 @@ promoted into scope:
 
 ## 12. Important Engineering Rules
 
--   Do not substitute a Lambert solution for the optimized finite-thrust
-    trajectory. It may only be used to generate an initial guess.
--   Do not claim IPOPT directly optimizes categorical discrete engine
-    settings. The initial variable-performance model uses a continuous
-    operating command and an interpolated performance curve.
+-   Treat the formulation document referenced in Section 6 as the
+    authoritative source for all optimization-model details.
 -   Do not confuse UTC with SPICE ET/TDB.
 -   Do not treat a nearby precomputed porkchop solution as the result
     for a different selected date pair; it is only an initial guess for
     a new exact-date optimization.
 -   Do not assign an optimized propellant value to an uncomputed or
-        unverified point.
--   Do not require the user to specify arrival true anomaly; optimize
-    arrival phase on the target orbit.
--   Do not mix body-centered orbital elements with barycentric Cartesian
-    states without explicit frame transformations.
+    unverified point.
 -   Keep optimization convergence, feasibility, and independent
     verification as distinct statuses.
 -   Keep the initial implementation stateless and database-free unless
