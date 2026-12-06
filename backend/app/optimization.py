@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import casadi as ca
 import numpy as np
+from scipy.integrate import solve_ivp
 
 from app.ephemeris import Body, EphemerisService
 from app.lambert import (
@@ -452,7 +453,7 @@ class TransferOptimizer:
             except (LambertError, KeyError) as exc:
                 initial_guess_fallback_reason = str(exc)
             else:
-                initial_guess_method = "lambert_burn_coast_burn"
+                initial_guess_method = "lambert_nbody_finite_thrust"
                 phase_seed = lambert_seed.arrival_phase
         target_seed = self.target_state_numeric(
             transfer,
@@ -1155,14 +1156,8 @@ class TransferOptimizer:
                 reference_relative_states[index] + sun_barycentric_state
             )
         reference_states = np.asarray(reference_states, dtype=float)
-        reference_by_time = {
-            normalized_time: reference_states[index]
-            for index, normalized_time in enumerate(normalized_times)
-        }
-
         lambert_arrival_velocity_barycentric = (
-            np.asarray(sun_arrival_state["velocity_km_s"], dtype=float)
-            + lambert.arrival_velocity_km_s
+            reference_states[-1, 3:]
         )
         phase_candidates = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
         target_candidates = [
@@ -1186,52 +1181,8 @@ class TransferOptimizer:
         arrival_phase = float(phase_candidates[phase_index])
         target_state = target_candidates[phase_index]
 
-        departure_delta_position = (
-            transfer.departure_state[:3] - reference_by_time[0.0][:3]
-        )
-        departure_delta_velocity = (
-            transfer.departure_state[3:6] - reference_by_time[0.0][3:6]
-        )
-        arrival_delta_position = target_state[:3] - reference_by_time[1.0][:3]
-        arrival_delta_velocity = target_state[3:6] - reference_by_time[1.0][3:6]
-
-        def corrected_reference(normalized_time: float) -> np.ndarray:
-            time_value = round(float(normalized_time), 14)
-            reference = reference_by_time[time_value]
-            fraction = float(normalized_time)
-            fraction_squared = fraction * fraction
-            fraction_cubed = fraction_squared * fraction
-            h00 = 2.0 * fraction_cubed - 3.0 * fraction_squared + 1.0
-            h10 = fraction_cubed - 2.0 * fraction_squared + fraction
-            h01 = -2.0 * fraction_cubed + 3.0 * fraction_squared
-            h11 = fraction_cubed - fraction_squared
-            dh00 = (6.0 * fraction_squared - 6.0 * fraction) / duration
-            dh10 = 3.0 * fraction_squared - 4.0 * fraction + 1.0
-            dh01 = (-6.0 * fraction_squared + 6.0 * fraction) / duration
-            dh11 = 3.0 * fraction_squared - 2.0 * fraction
-            correction_position = (
-                h00 * departure_delta_position
-                + h10 * duration * departure_delta_velocity
-                + h01 * arrival_delta_position
-                + h11 * duration * arrival_delta_velocity
-            )
-            correction_velocity = (
-                dh00 * departure_delta_position
-                + dh10 * departure_delta_velocity
-                + dh01 * arrival_delta_position
-                + dh11 * arrival_delta_velocity
-            )
-            return np.concatenate(
-                (
-                    reference[:3] + correction_position,
-                    reference[3:] + correction_velocity,
-                )
-            )
-
         departure_delta_v = (
-            lambert.departure_velocity_km_s
-            + np.asarray(sun_departure_state["velocity_km_s"], dtype=float)
-            - transfer.departure_state[3:6]
+            reference_states[0, 3:] - transfer.departure_state[3:6]
         )
         arrival_delta_v = (
             target_state[3:6] - lambert_arrival_velocity_barycentric
@@ -1337,35 +1288,91 @@ class TransferOptimizer:
                 activity * activity_scale for activity in activities
             ]
 
-        def mass_at(normalized_time: float) -> float:
-            elapsed = min(max(normalized_time, 0.0), 1.0) * duration
-            propellant_used = 0.0
-            for element, activity in enumerate(activities):
-                active_interval = min(
-                    max(elapsed - element * element_duration, 0.0),
-                    element_duration,
-                )
-                propellant_used += (
-                    activity * mass_flow_rate * active_interval
-                )
-            return max(
-                request.dry_mass_kg,
-                request.initial_mass_kg - propellant_used,
-            )
-
-        states_by_time = {
-            normalized_time: np.concatenate(
-                (
-                    corrected_reference(normalized_time),
-                    [mass_at(normalized_time)],
-                )
-            )
-            for normalized_time in normalized_times
-        }
         commands = tuple(
             float(command) if command is not None else 0.0
             for _ in range(element_count)
         )
+
+        # The Lambert path supplies only the reference geometry used to
+        # estimate the controls. Seed states come from propagation under the
+        # actual ephemeris-driven n-body and finite-thrust equations.
+        states_by_time: dict[float, np.ndarray] = {
+            0.0: transfer.departure_state.copy()
+        }
+        current_state = transfer.departure_state.copy()
+        requested_times = np.asarray(normalized_times, dtype=float) * duration
+        for element in range(element_count):
+            interval_start = element * element_duration
+            interval_end = (element + 1) * element_duration
+            sample_times = sorted(
+                {
+                    interval_start,
+                    interval_end,
+                    *(
+                        float(time_value)
+                        for time_value in requested_times
+                        if interval_start < time_value < interval_end
+                    ),
+                }
+            )
+            activity = activities[element]
+            direction = directions[element]
+            operating_command = (
+                commands[element]
+                if isinstance(transfer.propulsion, VariablePerformanceEngine)
+                else None
+            )
+            operating_point = transfer.propulsion.operating_point(
+                operating_command
+            )
+
+            def physical_dynamics(elapsed: float, state: np.ndarray) -> np.ndarray:
+                acceleration = np.zeros(3, dtype=float)
+                epoch = transfer.start_et + elapsed
+                for body in transfer.force_bodies:
+                    body_position = np.asarray(
+                        self.ephemeris.state_at_et(epoch, body.key)["position_km"],
+                        dtype=float,
+                    )
+                    relative = state[:3] - body_position
+                    distance_squared = float(np.dot(relative, relative)) + 1e-12
+                    acceleration -= (
+                        body.gravitational_parameter_km3_s2
+                        * relative
+                        / (distance_squared * np.sqrt(distance_squared))
+                    )
+                acceleration += (
+                    activity
+                    * operating_point.thrust_newtons
+                    / (1000.0 * state[6])
+                    * direction
+                )
+                mass_flow = -activity * operating_point.thrust_newtons / (
+                    operating_point.specific_impulse_seconds
+                    * STANDARD_GRAVITY_M_S2
+                )
+                return np.concatenate((state[3:6], acceleration, [mass_flow]))
+
+            propagated = solve_ivp(
+                physical_dynamics,
+                (interval_start, interval_end),
+                current_state,
+                method="DOP853",
+                t_eval=sample_times,
+                rtol=1e-10,
+                atol=np.array([1e-3] * 3 + [1e-9] * 3 + [1e-7]),
+                max_step=element_duration / 8.0,
+            )
+            if not propagated.success or propagated.y.shape[1] != len(sample_times):
+                raise LambertError(
+                    f"N-body finite-thrust seed propagation failed in element {element}: "
+                    f"{propagated.message}"
+                )
+            current_state = propagated.y[:, -1].copy()
+            for sample_time, sample_state in zip(sample_times, propagated.y.T):
+                normalized_time = round(sample_time / duration, 14)
+                states_by_time[normalized_time] = sample_state.copy()
+
         return LambertCollocationSeed(
             arrival_phase=arrival_phase,
             states_by_time=states_by_time,
