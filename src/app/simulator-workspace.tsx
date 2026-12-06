@@ -460,41 +460,75 @@ export function SimulatorWorkspace() {
     const backendUrl = getBackendBaseUrl();
 
     try {
-      for (let offset = 0; offset < totalGridPoints; offset += 1) {
-        if (stopRequested.current) break;
-        const runningCells = pendingCells.map((cell) =>
-          cell.flatIndex === offset ? { ...cell, status: "running" as const } : cell,
+      const startResponse = await fetch(`${backendUrl}/optimization/grid/jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+        cache: "no-store",
+      });
+      if (!startResponse.ok) {
+        throw new Error(await responseError(startResponse));
+      }
+      const started = await startResponse.json();
+      if (!isRecord(started) || typeof started.job_id !== "string") {
+        throw new Error("The backend returned an invalid grid job.");
+      }
+      const jobId = started.job_id;
+      let stopSent = false;
+      while (true) {
+        if (stopRequested.current && !stopSent) {
+          const stopResponse = await fetch(
+            `${backendUrl}/optimization/grid/jobs/${jobId}/stop`,
+            { method: "POST", cache: "no-store" },
+          );
+          if (!stopResponse.ok) {
+            throw new Error(await responseError(stopResponse));
+          }
+          stopSent = true;
+        }
+        const statusResponse = await fetch(
+          `${backendUrl}/optimization/grid/jobs/${jobId}`,
+          { cache: "no-store" },
         );
-        pendingCells = runningCells;
-        setCells(runningCells);
-
-        const response = await fetch(`${backendUrl}/optimization/grid/batch`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...requestBody,
-            batch_offset: offset,
-          }),
-          cache: "no-store",
+        if (!statusResponse.ok) {
+          throw new Error(await responseError(statusResponse));
+        }
+        const job = await statusResponse.json();
+        if (!isRecord(job)) {
+          throw new Error("The backend returned an invalid grid job status.");
+        }
+        const batch = parseGridBatch({
+          grid_size: gridSize,
+          total_points: totalGridPoints,
+          batch_offset: 0,
+          next_offset: job.next_offset,
+          complete: job.status === "complete",
+          points: job.points,
         });
-        if (!response.ok) {
-          throw new Error(await responseError(response));
+        pendingCells = pendingCells.map((cell) => {
+          const point = batch.points.find(
+            (result) => result.flat_index === cell.flatIndex,
+          );
+          return point ? mapGridPoint(point) : cell;
+        });
+        if (typeof job.current_offset === "number") {
+          pendingCells = pendingCells.map((cell) =>
+            cell.flatIndex === job.current_offset
+              ? { ...cell, status: "running" as const }
+              : cell,
+          );
         }
-        const batch = parseGridBatch(await response.json());
-        if (
-          batch.batch_offset !== offset ||
-          batch.next_offset !== offset + 1 ||
-          batch.points.length !== 1 ||
-          batch.points[0].flat_index !== offset
-        ) {
-          throw new Error("The backend returned an unexpected grid batch.");
-        }
-        const resultCell = mapGridPoint(batch.points[0]);
-        pendingCells = pendingCells.map((cell) =>
-          cell.flatIndex === offset ? resultCell : cell,
-        );
         setCells(pendingCells);
-        setCompletedPoints(offset + 1);
+        setCompletedPoints(batch.next_offset);
+        if (job.status === "failed") {
+          throw new Error(
+            typeof job.error === "string"
+              ? job.error
+              : "The grid analysis failed on the backend.",
+          );
+        }
+        if (job.status === "complete" || job.status === "stopped") break;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
       }
       if (stopRequested.current) {
         const stoppedAfter = pendingCells.filter(

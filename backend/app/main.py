@@ -1,6 +1,9 @@
 import importlib
 import importlib.metadata
 import os
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -44,6 +47,51 @@ propagator = CoastPropagator(ephemeris)
 transfer_optimizer = TransferOptimizer(ephemeris, orbits)
 trajectory_verifier = TrajectoryVerifier(ephemeris, transfer_optimizer)
 porkchop_grid = PorkchopGridService(transfer_optimizer, trajectory_verifier)
+grid_job_executor = ThreadPoolExecutor(max_workers=1)
+grid_jobs: dict[str, dict[str, Any]] = {}
+grid_jobs_lock = threading.Lock()
+
+
+def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
+    for offset in range(request.batch_offset, 25):
+        with grid_jobs_lock:
+            job = grid_jobs[job_id]
+            if job["stop_requested"]:
+                job["status"] = "stopped"
+                return
+            job["current_offset"] = offset
+        try:
+            batch = porkchop_grid.run_batch(
+                request.model_copy(update={"batch_offset": offset, "batch_size": 1})
+            )
+        except Exception as exc:
+            with grid_jobs_lock:
+                job = grid_jobs[job_id]
+                job["error"] = str(exc)
+                job["status"] = "failed"
+            return
+        with grid_jobs_lock:
+            job = grid_jobs[job_id]
+            job["points"].extend(batch["points"])
+            job["next_offset"] = batch["next_offset"]
+            job["current_offset"] = None
+    with grid_jobs_lock:
+        grid_jobs[job_id]["status"] = "complete"
+
+
+def grid_job_snapshot(job_id: str) -> dict[str, Any] | None:
+    with grid_jobs_lock:
+        job = grid_jobs.get(job_id)
+        if job is None:
+            return None
+        return {
+            "job_id": job_id,
+            "status": job["status"],
+            "current_offset": job["current_offset"],
+            "next_offset": job["next_offset"],
+            "points": list(job["points"]),
+            "error": job["error"],
+        }
 
 
 def get_app() -> FastAPI:
@@ -301,6 +349,48 @@ def get_app() -> FastAPI:
             return JSONResponse(status_code=503, content={"detail": str(exc)})
         except RuntimeError as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.post("/optimization/grid/jobs", status_code=202)
+    async def start_grid_job(request: PorkchopGridBatchRequest) -> Any:
+        with grid_jobs_lock:
+            if any(job["status"] == "running" for job in grid_jobs.values()):
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": "A grid analysis is already running."},
+                )
+            for finished_id in [
+                key
+                for key, job in grid_jobs.items()
+                if job["status"] != "running"
+            ]:
+                del grid_jobs[finished_id]
+            job_id = str(uuid.uuid4())
+            grid_jobs[job_id] = {
+                "status": "running",
+                "current_offset": None,
+                "next_offset": request.batch_offset,
+                "points": [],
+                "error": None,
+                "stop_requested": False,
+            }
+            grid_job_executor.submit(run_grid_job, job_id, request)
+        return {"job_id": job_id}
+
+    @app.get("/optimization/grid/jobs/{job_id}")
+    async def get_grid_job(job_id: str) -> Any:
+        snapshot = grid_job_snapshot(job_id)
+        if snapshot is None:
+            return JSONResponse(status_code=404, content={"detail": "Grid job not found."})
+        return snapshot
+
+    @app.post("/optimization/grid/jobs/{job_id}/stop")
+    async def stop_grid_job(job_id: str) -> Any:
+        with grid_jobs_lock:
+            job = grid_jobs.get(job_id)
+            if job is None:
+                return JSONResponse(status_code=404, content={"detail": "Grid job not found."})
+            job["stop_requested"] = True
+        return {"status": "stopping"}
 
     @app.post("/verification/trajectory")
     async def verify_trajectory(
