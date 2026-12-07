@@ -1,9 +1,17 @@
 # Finite-Thrust N-Body Trajectory Optimization
 
 This document describes the formulation and solve workflow implemented by
-`backend/app/optimization.py`, `backend/app/optimization_grid.py`, and
+`backend/app/optimization.py`, `backend/app/multiphase.py`,
+`backend/app/phases/`, `backend/app/optimization_grid.py`, and
 `backend/app/verification.py`. It records current behavior; it is not a proposal
 for a different formulation.
+
+Two transcriptions are implemented. Transfers that start and end at the same
+body use the single-phase Cartesian transcription of Sections 1 to 8.
+Interplanetary transfers (departure body different from arrival body) use the
+multi-phase low-thrust transcription of Section 9, which shares the problem
+definition, propulsion model, screening (Section 5a) and verification
+philosophy but replaces the dynamics, mesh, seed and acceptance rules.
 
 ## 1. Problem definition and frames
 
@@ -236,17 +244,18 @@ value. Same-body transfers are not screened. Solved results also report the
 
 ## 6. Initialization and grid mesh continuation
 
-The first attempt uses a Lambert-based N-body finite-thrust seed when available.
-It is an initialization heuristic, not a feasible solution of the full NLP.
-If the seed cannot be built, the implementation falls back to a linear state
-guess and a control guess. Additional requested initial guesses use alternative
-phase/control seeds.
+This section applies to the single-phase transcription (same-body transfers).
+The first attempt uses a linear state guess between the departure state and a
+target-orbit state, with a control guess. It is an initialization heuristic,
+not a feasible solution of the full NLP. Additional requested initial guesses
+use alternative phase/control seeds. Interplanetary transfers use the seed of
+Section 9.6.
 
 For grid points, the last optimizer result with `status="optimized"` is used to
 seed the next eligible point, whether or not independent verification of that
 point succeeded. The seed's trajectory and element controls are interpolated
 onto the next point's mesh and shifted to its departure state. If the seed
-cannot be read, the Lambert seed is used instead.
+cannot be read, the linear guess is used instead.
 
 Grid solves use mesh continuation before the requested mesh: solve at 4-element
 increments below the requested mesh, each with at most 1000 iterations and one
@@ -255,9 +264,13 @@ coarse stage does not optimize, continuation stops and the requested-mesh solve
 still runs, seeded by the last successful coarse or neighboring grid solution
 when one exists. The requested-mesh solve uses the request's iteration and
 initial-guess settings. Single-transfer optimization does not apply this grid
-continuation workflow.
+continuation workflow, and interplanetary grid points skip it: each is solved
+directly by the multi-phase transcription, which builds its own seed.
 
 ## 7. Acceptance and independent verification
+
+This section applies to the single-phase transcription. The multi-phase
+acceptance rules and verification checks are in Section 9.8.
 
 A solver result is accepted by the optimizer only if IPOPT reports success and
 all of these checks pass:
@@ -288,50 +301,374 @@ state, a free arrival true anomaly on the specified target orbit, prescribed
 ephemerides, Newtonian point-mass gravity, and piecewise-constant controls. It
 does not include atmospheric forces, finite body shape, shadowing, thermal or
 engine warm-up constraints, or discrete engine switching. Lambert's problem is
-used only to construct an initial guess; it is not the transfer optimizer.
+not used by either transcription.
 
-### 8.1 Known limitation: endpoint orbits on a uniform mesh
+### 8.1 Endpoint orbits and the single-phase mesh
 
-The single-phase transcription uses one uniform mesh of at most 40 elements
-over the whole transfer. For an interplanetary transfer each element spans days
-to weeks, while a low parking or target orbit has a period of hours. One
-degree-3 polynomial with one constant thrust vector cannot follow the hundreds
-of revolutions inside the first or last element, so the collocation defects
-there cannot vanish. IPOPT then reports `Infeasible_Problem_Detected` or
-`Maximum_Iterations_Exceeded` even for missions that are physically possible.
-For low-thrust engines the escape and capture are spirals of thousands of
-revolutions, so the Lambert seed's n-body propagation through them is also
-very slow. Section 9 specifies the reformulation that removes this limitation.
+The single-phase transcription uses one uniform time mesh of at most 40
+elements. For an interplanetary low-thrust transfer each element would span
+days to weeks while the parking and target orbits have periods of hours, so
+one degree-3 polynomial with one constant thrust vector cannot follow the
+hundreds of revolutions inside the first and last elements, and the collocation
+defects there cannot vanish. In addition, the default 1.1 R clearance radius
+lies above a 300 km parking orbit, so the first element's interior samples were
+infeasible by construction. IPOPT then reported `Infeasible_Problem_Detected`
+or `Maximum_Iterations_Exceeded` with small but persistent `inf_pr` and
+`inf_du`. Interplanetary transfers therefore use Section 9; the single-phase
+transcription is kept for same-body transfers.
 
-## 9. Planned multi-phase low-thrust formulation (not yet implemented)
+## 9. Multi-phase low-thrust formulation (interplanetary transfers)
 
-The first release targets low-thrust engines only. The transfer will be split
-into five phases with fixed overall \(t_0\) and \(t_f\) and free internal
-boundary times \(t_0<t_1<t_2<t_3<t_4<t_f\):
+The first release supports low-thrust engines only: request validation rejects
+an interplanetary request whose maximum thrust-to-weight ratio
+\(\bar T_{\max}/(m_0 g_0)\) exceeds \(10^{-2}\). Overall \(t_0\) and \(t_f\)
+are fixed; the internal phase boundary times are free.
 
-| Phase | State | Independent variable | Scales |
+| Phase | State | Independent variable | Dynamics |
 |---|---|---|---|
-| E1 escape spiral | departure-body-centered mean modified equinoctial elements \((p,f,g,h,k,L)\) and mass | time | parking-orbit radius and period |
-| E2 escape exit | departure-body-centered Cartesian state and mass | Sundman \(dt=r^{3/2}ds\) | as E1 |
-| H cruise | barycentric Cartesian state and mass (the current transcription) | normalized time | 1 AU and solar time unit |
-| C2 capture entry | arrival-body-centered Cartesian state and mass | Sundman | target-orbit radius and period |
-| C1 capture spiral | arrival-body-centered mean MEE and mass | time | as C2 |
+| E escape spiral | departure-body-centered mean MEE \((p,f,g,h,k)\) and mass | normalized time, free duration \(\Delta t_E\) | orbit-averaged Gauss equations, central gravity |
+| H n-body | barycentric \(\mathbf r,\mathbf v\), mass, elapsed time | generalized Sundman variable, free length \(S\) | full point-mass n-body (Section 2) |
+| C capture spiral | arrival-body-centered mean MEE and mass | normalized time, free duration \(\Delta t_C\) | orbit-averaged Gauss equations, central gravity |
 
-- E1 and C1 use the Gauss variational equations in MEE, averaged over one
-  revolution by Gauss–Legendre quadrature in true longitude. Each element holds
-  constant RTN steering angles and throttle across many revolutions. These
-  phases use central gravity only, and the neglect of third-body perturbations
-  is stated explicitly.
-- E1→E2 and C2→C1 switch where averaging stops being valid. Mean elements are
-  converted to an osculating state at the switch, and this approximation is
-  recorded.
-- E2→H and H→C2 are at the sphere of influence, with continuity of barycentric
-  position, velocity and mass.
-- C1 ends on the target orbit elements with the arrival anomaly free.
-- Each phase scales its constraints in local units. The Approach A exemption
-  applies at the E1 initial point and the C1 terminal point only.
-- Under averaging, the user's initial true anomaly only sets the initial
-  fast angle.
+**Deviation from the earlier five-phase plan.** The plan had separate
+Sundman-regularized escape-exit and capture-entry phases (E2, C2) between the
+spirals and a time-meshed cruise. Those phases would have used the same n-body
+dynamics as the cruise in a different frame, so they are merged into H. H uses
+a generalized Sundman variable that adapts the step to the locally dominant
+body (Section 9.4). This removes two phase junctions while keeping
+per-revolution resolution near both planets.
 
-This section becomes authoritative, and replaces Section 8.1, when the
-implementation lands.
+### 9.1 Modified equinoctial elements
+
+\[
+p=a(1-e^2),\quad f=e\cos(\omega+\Omega),\quad g=e\sin(\omega+\Omega),\quad
+h=\tan\tfrac i2\cos\Omega,\quad k=\tan\tfrac i2\sin\Omega,\quad
+L=\Omega+\omega+\nu .
+\]
+
+The conversions to and from Cartesian states (`backend/app/phases/mee.py`) use
+the equinoctial basis
+\(\hat{\mathbf f}=(1-k^2+h^2,\,2hk,\,-2k)/s^2\),
+\(\hat{\mathbf g}=(2hk,\,1+k^2-h^2,\,2h)/s^2\), \(s^2=1+h^2+k^2\):
+\(\mathbf r=\frac{p}{w}(\cos L\,\hat{\mathbf f}+\sin L\,\hat{\mathbf g})\),
+\(\mathbf v=\sqrt{\mu/p}\,[-(\sin L+g)\hat{\mathbf f}+(\cos L+f)\hat{\mathbf g}]\),
+\(w=1+f\cos L+g\sin L\). Retrograde equatorial orbits (\(i=180^\circ\)) are
+singular and are not supported.
+
+With a radial-transverse-normal thrust acceleration \(\boldsymbol\Delta\), the
+Gauss variational equations are
+\(\dot{\mathbf x}=\sqrt{p/\mu}\,B(\mathbf x,L)\boldsymbol\Delta\) for
+\(\mathbf x=(p,f,g,h,k)\), with the standard rows
+
+\[
+\begin{aligned}
+B_p&=(0,\ 2p/w,\ 0),\\
+B_f&=\left(\sin L,\ \tfrac{(w+1)\cos L+f}{w},\ -\tfrac{(h\sin L-k\cos L)g}{w}\right),\\
+B_g&=\left(-\cos L,\ \tfrac{(w+1)\sin L+g}{w},\ \tfrac{(h\sin L-k\cos L)f}{w}\right),\\
+B_h&=\left(0,\ 0,\ \tfrac{s^2\cos L}{2w}\right),\qquad
+B_k=\left(0,\ 0,\ \tfrac{s^2\sin L}{2w}\right),
+\end{aligned}
+\]
+
+and \(\dot L=\sqrt{\mu p}\,(w/p)^2+\sqrt{p/\mu}\,(h\sin L-k\cos L)\Delta_n/w\).
+
+### 9.2 Averaged spiral dynamics
+
+Over one Keplerian revolution the slow elements change little, so phases E and
+C integrate the orbit-averaged rates
+
+\[
+\langle\dot{\mathbf x}\rangle=
+\frac{\sum_{j}\dot{\mathbf x}(L_j)\,w_j^{-2}}{\sum_j w_j^{-2}},
+\qquad L_j=\frac{2\pi j}{N_L},\ j=0,\dots,N_L-1,\ N_L=20,
+\]
+
+which is the time average \(\frac1P\oint\dot{\mathbf x}\,dt\) with
+\(dt=dL/\dot L_{\rm Kepler}\), \(\dot L_{\rm Kepler}\propto w^2\), evaluated
+by the trapezoidal rule. That rule converges spectrally for these periodic
+integrands. Mass flow is constant over a revolution. Only the central body's
+gravity is modeled in E and C: solar and third-body perturbations, and the
+body's oblateness, are neglected there. This is an explicit approximation,
+bounded by the switch criterion of Section 9.3.
+
+**Steering.** Each spiral element \(k\) holds a throttle \(\sigma_k\in[0,1]\),
+a variable-engine command \(c_k\) when relevant, and steering weights
+\(\boldsymbol\lambda_k\in\mathbb R^5\) with \(\|\boldsymbol\lambda_k\|=1\).
+At each true longitude the thrust direction is the locally optimal direction
+for that weighted combination of element rates:
+
+\[
+\mathbf d(L)=\lambda_p\frac{B_p}{p}+\lambda_fB_f+\lambda_gB_g+\lambda_hB_h+\lambda_kB_k,
+\qquad
+\mathbf u(L)=\frac{\mathbf d}{\sqrt{\|\mathbf d\|^2+\epsilon_s^2}},\ \epsilon_s=10^{-3},
+\]
+
+and \(\boldsymbol\Delta=\sigma_k\bar T(c_k)/(1000m)\,\mathbf u(L)\). Unlike a
+constant RTN direction, this family can change inclination and node on a
+circular orbit, because the normal component follows the sign of
+\(\cos L\) or \(\sin L\). Tangential steering is \(\boldsymbol\lambda=(\pm1,0,0,0,0)\).
+
+**Fast angle.** The averaged model does not track the true longitude, so the
+longitude at the E→H and H→C boundaries is a free decision variable. For a
+near-circular spiral this is consistent with the physics: starting the thrust
+up to one parking-orbit period later rotates the whole spiral about the orbit
+normal, which reaches any end longitude for a delay of at most one parking
+period (about 90 minutes in low Earth orbit). For the same reason the user's
+initial true anomaly only sets the initial fast angle and has negligible
+effect on the transfer.
+
+**Scaling.** E uses length unit \(p_D\) (departure semilatus rectum) and time
+unit \(\sqrt{p_D^3/\mu_D}\); C uses the target \(p_A\) and
+\(\sqrt{p_A^3/\mu_A}\). States are \((p/\ell,f,g,h,k,m/m_0)\). The phase
+duration is \(\Delta t=\Delta t_{\rm seed}\,\hat d\) with \(\hat d\geq0.01\).
+
+**Bounds.** \(\sigma_k\in[0,1]\), \(c_k\in[0,1]\), and
+\(\boldsymbol\lambda_k\in[-1,1]^5\). The normalization
+\(\|\boldsymbol\lambda_k\|=1\) alone leaves its tangent directions unbounded in a
+Newton step, so the box keeps the steps bounded.
+
+**Mesh.** Each spiral uses `spiral_mesh_elements` (default 12, range 4–40)
+equal elements in normalized time with degree-3 Radau collocation.
+
+### 9.3 Switch orbits and spiral boundary conditions
+
+A spiral ends (E) or starts (C) where the mean orbit reaches the switch
+semilatus rectum
+
+\[
+p_{sw}=\min\!\left(\sqrt{\frac{\varepsilon\,\mu}{a_{T,\max}}},\ 0.1\,r_{SOI}\right),
+\qquad a_{T,\max}=\frac{\bar T_{\max}}{1000\,m_{dry}},
+\]
+
+where \(\varepsilon\) is `spiral_switch_ratio` (default 0.01, maximum 0.05). At
+\(p_{sw}\) thrust is at most \(\varepsilon\) times local gravity, so the
+velocity change per revolution is at most about \(2\pi\varepsilon\) of the
+orbital speed. \(r_{SOI}=d(\mu/\mu_{sun})^{2/5}\) uses the body's heliocentric
+distance at \(t_0\). A spiral phase is omitted when \(p_{sw}<1.2\) times the
+endpoint orbit's apoapsis radius (thrust too high for averaging) or when the
+endpoint body is the Sun. H then starts on the fixed departure state, or ends
+on the target orbit with a free anomaly in \([0,2\pi]\) as in Section 3.
+
+Boundary conditions:
+
+- E start: \((p,f,g,h,k)\) equal the departure orbit's elements and
+  \(m=m_0\).
+- E end: \(p=p_{sw,D}\).
+- C start: \(p=p_{sw,A}\).
+- C end: \((p,f,g,h,k)\) equal the target orbit's elements; \(L\) is free.
+  This is the multi-phase form of the free arrival anomaly.
+- The eccentricity is bounded, \(f^2+g^2\leq e_{\max}^2\), with
+  \(e_{\max}=\max(0.7,\min(0.95,e_{\rm endpoint}+0.1))\), to keep the
+  20-node average accurate.
+
+**Clearance (per-phase Approach A).** The default clearance radius
+\(1.1R\) lies above common parking orbits (\(6678<7016\) km for a 300 km Earth
+orbit). The spiral is therefore required to keep its osculating periapsis
+above
+
+\[
+r_{clear}=\min\!\left(0.995\,r_{p,\rm endpoint},\ \kappa_{body}R\right),
+\]
+
+that is, it may not dip below (almost) its own endpoint orbit. Periapsis
+\(p/(1+e)\geq r_c\) is imposed as the pair
+
+\[
+p-r_c\geq0,\qquad (p-r_c)^2-r_c^2(f^2+g^2)\geq0,
+\]
+
+in phase units, at every node and collocation point except the fixed E initial
+node and the C terminal node. The direct form with
+\(e=\sqrt{f^2+g^2+\epsilon^2}\) has curvature of order \(1/\epsilon\) on circular
+orbits, which is where spirals start and end, and it destabilized IPOPT. The
+0.5% relief avoids a zero-slack constraint next to the fixed nodes. Third-body clearance is not checked in E and C, which stay deep
+inside the endpoint body's sphere of influence.
+
+### 9.4 Regularized n-body phase H
+
+H uses the full dynamics of Section 2: all force bodies as point masses, the
+thrust-vector control with throttle slack (\(\sigma_k^2\geq\|\mathbf u_k\|^2\))
+and the same mass flow. Time is a state. The independent variable \(s\) obeys
+
+\[
+\frac{dt}{ds}=g(\mathbf r,t)=\left(\sum_{b\in\mathcal B}\frac{\mu_b}{\|\mathbf r-\mathbf r_b(t)\|^3}+\frac{1}{T_{cap}^2}\right)^{-1/2},
+\]
+
+the local dynamical time scale (seconds per radian of local mean motion). Near
+a planet it equals the classical Sundman \(r^{3/2}/\sqrt{\mu}\), so a fixed
+\(s\)-step gives a fixed fraction of a revolution. In heliocentric cruise it
+becomes the solar time scale, capped by \(T_{cap}\) (below). With
+\(\tau=s/S\in[0,1]\) and \(S\) a decision variable (\(\hat S\geq0.05\) of its
+seed value),
+
+\[
+\frac{d\mathbf X}{d\tau}=S\,g(\mathbf r,t)\,
+\left(\mathbf v,\ \mathbf a_g+\mathbf a_T,\ \dot m,\ 1\right).
+\]
+
+Body states inside the NLP come from cubic B-splines of the SPICE ephemeris
+(6-hour knots over \([t_0,t_f]\), `backend/app/phases/nbody.py`), so they can
+be evaluated and differentiated at the variable node times. Scaling:
+\(\hat{\mathbf r}=\mathbf r/10^6\) km, \(\hat{\mathbf v}=\mathbf v/(1\) km/s\()\),
+\(\hat m=m/m_0\), \(\hat t=(t-t_0)/10^6\) s. The NLP tolerance \(10^{-7}\) is
+then 0.1 km, 0.1 mm/s, \(10^{-7}m_0\) and 0.1 s.
+
+Controls are bounded by \(\sigma_k\in[0,1]\) and \(\mathbf u_k\in[-1,1]^3\) in
+addition to the cone. The cone \(\sigma_k^2-\|\mathbf u_k\|^2\geq0\) is not
+concave, so its linearization does not bound \(\mathbf u_k\); without the box,
+early Newton steps moved \(\mathbf u_k\) to magnitudes above 10.
+
+Clearance in H uses the full Section 3 radii for every force body with no
+exemptions, as \(d_b/(\kappa_bR_b)-1\geq0\) at every node and collocation
+point. Mass is bounded below by dry mass at the same points.
+
+### 9.5 Phase links and the n-body mesh
+
+- E→H: \(\mathbf r_H(0)=\mathbf r_D(t_0+\Delta t_E)+\mathbf r(\mathbf x_E(1),L_{EH})\),
+  likewise for velocity, \(m_H(0)=m_E(1)\), \(t_H(0)=t_0+\Delta t_E\). The
+  mean elements are used as osculating elements at the switch; the
+  difference is \(O(\varepsilon)\).
+- H→C: \(\mathbf r_H(1)=\mathbf r_A(t_f-\Delta t_C)+\mathbf r(\mathbf x_C(0),L_{HC})\),
+  likewise for velocity, \(m_C(0)=m_H(1)\), \(t_H(1)=t_f-\Delta t_C\).
+- Link rows are scaled in H units.
+- The boundary longitudes \(L_{EH}\) and \(L_{HC}\) are bounded to their seed
+  value \(\pm1.5\pi\). This covers every angle and limits Newton steps in these
+  strongly nonlinear variables.
+
+The H mesh is non-uniform in \(\tau\) and is fixed from the seed. Element
+boundaries are placed along the seed so that each element covers at most
+\(2\pi/n_{rev}\) of \(s\), where \(n_{rev}\) is `elements_per_revolution`
+(default 8, range 4–16), at most a change of 0.4 in \(\ln g\), and at most a
+change of \(0.5\bar T\) in the seed's required thrust vector. The second
+rule refines the transition from planet-dominated to Sun-dominated motion,
+where \(g\) grows by two orders of magnitude within one revolution-sized
+\(s\)-interval and \(t(s)\) is not polynomial-like. The third rule lets the
+piecewise-constant thrust follow the seed bridge's thrust profile. Without it,
+a 32-day cruise element spanning a bridge blend left velocity defects of
+4 km/s in the seed, and IPOPT's first steps diverged. \(T_{cap}\) is the seed's
+heliocentric bridge duration divided by
+`mesh_elements`\(\cdot 2\pi/n_{rev}\), so the cruise keeps about
+`mesh_elements` elements away from thrust transitions. The element count is
+capped at 400 by enlarging all three limits by 25% until it fits. Each
+element's seed thrust is the time average of the seed's required thrust over
+the element (9 samples, trapezoid rule).
+
+### 9.6 Seed
+
+- E: the averaged dynamics integrated forward from the departure elements with
+  tangential steering at throttle 0.95 until \(p=p_{sw,D}\). This is an
+  Edelbaum spiral, which matches the rocket equation with
+  \(\Delta v=v_c(p_D)-v_c(p_{sw})\).
+- C: the same, integrated backward from the target elements with retrograde
+  steering. The final mass is estimated from an Edelbaum budget: the
+  heliocentric Edelbaum \(\Delta v\) plus the tails' \(v_c(p_{sw})\) plus the
+  capture spiral.
+- H: three pieces.
+  - A tangential-thrust escape tail, integrated planet-relative
+    (two-body plus thrust) from the E end state at longitude 0 to zero orbital
+    energy.
+  - A retrograde capture tail, integrated backward from the C start state
+    to zero energy.
+  - A heliocentric bridge between the two tail ends over the span
+    \(\Delta t_B\). Two shapes are built, and the one with the smaller peak
+    required acceleration (sampled at 200 points) is used:
+    - Blended Lambert: the prograde zero-revolution Lambert arc between the
+      two tail-end positions in \(\Delta t_B\) (long way when the prograde
+      transfer angle exceeds \(\pi\)). Over the first and last 30% of the span
+      it is blended into the Kepler arcs of the tail end states, with a
+      quintic smoothstep weight \(w\):
+      \(\mathbf r=\sum_i w_i\mathbf r_i\), so
+      \(\ddot{\mathbf r}=\sum_i(w_i\ddot{\mathbf r}_i+2\dot w_i\dot{\mathbf r}_i+\ddot w_i\mathbf r_i)\).
+      Thrust is needed only in the blends, about
+      \(1.9\,\Delta v_\infty/(0.3\,\Delta t_B)\) at each end.
+    - Cubic Hermite: a curve in heliocentric cylindrical coordinates in the
+      departure orbit plane, with the angle unwrapped so that its mean rate
+      matches the endpoint rates. This is the fallback when the Lambert
+      problem fails or needs a larger peak.
+  - The bridge's thrust is the shape's required acceleration minus solar
+    gravity. It is not clipped to the engine; Section 9.7 absorbs the excess.
+  - The n-body throttle is seeded at \(\min(1,\|\mathbf u_k\|+0.3)\). The
+    slack matters on ballistic seed arcs, where \(\mathbf u_k=0\): at
+    \(\mathbf u_k=0\) the cone row \(\sigma_k^2-\|\mathbf u_k\|^2\) has zero
+    gradient in \(\mathbf u_k\) and gradient \(2\sigma_k\) in \(\sigma_k\). With
+    a thin slack (\(10^{-3}\)) the first IPOPT steps diverged (\(\alpha\approx10^{-4}\),
+    Hessian regularization \(10^7\)). With 0.3 they were full steps.
+    With fixed epochs and poor planetary phasing, every shape needs far more
+    than the engine. For example, a 405-day cruise that must cover 182° of
+    heliocentric longitude needs about 16 km/s of impulsive \(\Delta v\). Stage 1
+    then correctly reports \(k^*>1\).
+- \(s(t)\) along the seed is integrated with steps of \(0.02\,g\).
+- Additional `initial_guess_count` attempts use boundary longitudes \(\pi\)
+  and \(\pi/2\).
+
+### 9.7 Thrust continuation
+
+Low-thrust seeds are rarely dynamically feasible. In particular, the Hermite
+bridge typically needs two to five times the available thrust. Each attempt
+therefore solves two NLPs:
+
+1. **Minimum-thrust stage.** Thrust acceleration in phase H is multiplied by a
+   decision variable \(k\geq0.01\), and mass flow is not. The spirals use the
+   real engine, because their seeds are exact integrations at 0.95 throttle and
+   are already consistent. The objective is
+   \(\min\ k-0.01\,\hat m_f\). The seed sets \(k\) to 1.1 times its largest
+   thrust demand, so the seed's thrust is attainable. If the converged
+   \(k^*>1+10^{-6}\), no transfer exists for this time of flight in the
+   neighborhood of the seed. The result is `infeasible`, and its `reason`
+   states the thrust multiple required.
+2. **Maximum-mass stage.** \(k=1\) and \(\min -\hat m_f\), warm-started from
+   stage 1 with the n-body thrust controls multiplied by \(k^*\). The
+   delivered thrust \(k^*\bar T\mathbf u\) is unchanged, so the warm start
+   reproduces the stage-1 trajectory exactly and is feasible.
+
+Both stages use the IPOPT settings of Section 5, with CasADi's
+`detect_simple_bounds`, so single-variable rows reach IPOPT as variable bounds
+that every iterate satisfies. Stage-1 diagnostics are
+reported under the attempt's `continuation`.
+
+### 9.8 Acceptance, outputs and verification
+
+**Acceptance.** A stage-2 result is accepted when all of these hold:
+
+- IPOPT reports success.
+- The maximum scaled equality residual and inequality violation are at most
+  \(10^{-7}\) in each phase's local units (Sections 9.2 and 9.4).
+- Sampled mass is not below dry mass.
+- The clearance margin is at least \(-10^{-3}\) km. In H this covers all
+  bodies; in the spirals it is the periapsis margin.
+
+Terminal residuals are reported in physical units but are not separate
+thresholds, because the terminal rows are already scaled in local units.
+
+**Outputs.**
+
+- `trajectory`: barycentric samples, each tagged with its `phase` and its
+  `representation`.
+  - Spiral samples (`mean_elements`) are positioned with a mean longitude
+    integrated from the boundary longitude. They are for display only.
+  - n-body samples (`osculating_cartesian`) come from the collocation
+    polynomials.
+- `control_history`: per-element segments. Spiral segments carry
+  `steering_weights` and a null `thrust_direction`; n-body segments carry an
+  inertial direction.
+- `phases`: boundary times, the node elements and masses, the boundary
+  longitudes, and the n-body start and end states.
+- `arrival_phase`: the target-orbit true anomaly implied by the final mean
+  longitude. It is free and only approximate.
+
+**Verification** (`TrajectoryVerifier._verify_multiphase`):
+
+- **Spirals.** The osculating Gauss equations, including \(\dot L\), are
+  integrated with CVODES (relative tolerance \(10^{-10}\)) under the
+  element-wise steering law. E starts from the departure orbit and the user's
+  true anomaly; C starts from its start elements and boundary longitude. The
+  end \(p\) must match within a relative `spiral_element_tolerance` (default
+  0.02), and \(f,g,h,k\) within the same absolute value. Mass must match within
+  `mass_tolerance_kg`, and the osculating periapsis must stay above the
+  clearance radius. The fast angle is not compared.
+- **n-body phase.** TudatPy propagates the optimizer's H start state with the
+  piecewise-constant thrust over the H time span. The result is compared with
+  the H samples (trajectory tolerances) and the H end state (terminal
+  tolerances), and checked for clearance against every body.
+- **Mass.** Final mass is checked against integrating the whole control
+  history.

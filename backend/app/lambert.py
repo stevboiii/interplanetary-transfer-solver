@@ -23,7 +23,9 @@ def solve_lambert_zero_revolution(
     arrival_position_km: np.ndarray,
     time_of_flight_seconds: float,
     gravitational_parameter_km3_s2: float,
+    long_way: bool = False,
 ) -> LambertSolution:
+    """Zero-revolution Lambert arc; ``long_way`` selects a transfer angle above pi."""
     departure_position = np.asarray(departure_position_km, dtype=float)
     arrival_position = np.asarray(arrival_position_km, dtype=float)
     if (
@@ -63,6 +65,8 @@ def solve_lambert_zero_revolution(
             "Lambert reference is undefined for collinear endpoint positions"
         )
 
+    if long_way:
+        sine = -sine
     transfer_parameter = sine * sqrt(radius_product / (1.0 - cosine))
     gravitational_parameter = gravitational_parameter_km3_s2
 

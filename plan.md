@@ -91,11 +91,11 @@ variable engine performance.
 
 The first release supports **low-thrust engines only**: engines whose thrust
 acceleration is small compared with local gravity in the departure and target
-orbits, so that escape and capture are many-revolution spirals. The planned
+orbits, so that escape and capture are many-revolution spirals. The
 multi-phase formulation (formulation document, Section 9) models those spirals
 with orbit-averaged dynamics, which are not valid for short, high-thrust burns.
-When that formulation lands, the UI and request validation shall reject or
-clearly flag high-thrust inputs.
+Request validation rejects interplanetary requests whose thrust-to-weight
+ratio exceeds \(10^{-2}\); the UI shall flag such inputs before submission.
 
 ### 3.2 Constant-performance engine
 
@@ -167,10 +167,9 @@ The initial orbit's departure phase must be defined. If the user does
 not supply an initial true anomaly, the application shall request one.
 The initial implementation requires a user-specified value so the
 departure orbit is fully configured for each departure epoch. Under the
-planned orbit-averaged escape phase, this value only sets the initial fast
-angle and has a negligible effect on a many-revolution spiral; the UI and
-documentation shall say so rather than imply that it fixes the departure
-geometry.
+orbit-averaged escape phase, this value only sets the initial fast angle and
+has a negligible effect on a many-revolution spiral; the UI and documentation
+shall say so rather than imply that it fixes the departure geometry.
 
 ### 3.5 Departure and arrival bodies
 
@@ -379,12 +378,12 @@ A trajectory shall be marked as verified only if independent propagation
 confirms that it satisfies the required numerical tolerances. Keep
 optimization convergence and verification status as separate fields.
 
-For the planned orbit-averaged spiral phases, the optimizer's states are mean
-orbital elements, not osculating states. Verification of those phases shall
-propagate the osculating trajectory under the reconstructed steering and
-compare mean elements and phase-boundary states, using tolerances suited to
-averaging. The formulation document defines those tolerances when the phases
-are implemented.
+For the orbit-averaged spiral phases, the optimizer's states are mean orbital
+elements, not osculating states. Verification of those phases propagates the
+osculating trajectory under the reconstructed steering and compares mean
+elements and phase-boundary states, using tolerances suited to averaging
+(formulation document, Section 9.8). The n-body phase is propagated with
+TudatPy from its optimized start state.
 
 ## 9. Visualization and User Interface
 

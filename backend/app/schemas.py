@@ -4,6 +4,10 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, model_validator
 
+STANDARD_GRAVITY_M_S2 = 9.80665
+MAXIMUM_LOW_THRUST_TO_WEIGHT = 1e-2
+"""Interplanetary transfers use the low-thrust (averaged-spiral) transcription."""
+
 
 class TimeConversionRequest(BaseModel):
     utc: str
@@ -180,6 +184,10 @@ class TransferOptimizationRequest(BaseModel):
     max_iterations: int = Field(default=5000, ge=100, le=5000)
     body_min_distance_factor: float = Field(default=1.1, ge=1)
     sun_min_distance_factor: float = Field(default=25, ge=1)
+    # Multi-phase low-thrust transcription (interplanetary transfers only).
+    spiral_switch_ratio: float = Field(default=0.01, gt=0, le=0.05)
+    spiral_mesh_elements: int = Field(default=12, ge=4, le=40)
+    elements_per_revolution: int = Field(default=8, ge=4, le=16)
 
     @model_validator(mode="after")
     def validate_optimization_setup(self) -> "TransferOptimizationRequest":
@@ -189,6 +197,23 @@ class TransferOptimizationRequest(BaseModel):
             )
         if self.initial_mass_kg < self.dry_mass_kg:
             raise ValueError("Initial spacecraft mass cannot be below dry mass")
+        if self.departure_body.lower() != self.arrival_body.lower():
+            if isinstance(self.propulsion, ConstantPropulsionRequest):
+                maximum_thrust = self.propulsion.thrust_newtons
+            else:
+                maximum_thrust = max(
+                    point.thrust_newtons
+                    for point in self.propulsion.performance_points
+                )
+            thrust_to_weight = maximum_thrust / (
+                self.initial_mass_kg * STANDARD_GRAVITY_M_S2
+            )
+            if thrust_to_weight > MAXIMUM_LOW_THRUST_TO_WEIGHT:
+                raise ValueError(
+                    "Interplanetary optimization supports low-thrust engines only: "
+                    f"thrust-to-weight {thrust_to_weight:.3g} exceeds "
+                    f"{MAXIMUM_LOW_THRUST_TO_WEIGHT:g}"
+                )
         return self
 
 
@@ -202,10 +227,12 @@ class TrajectoryVerificationRequest(BaseModel):
     terminal_velocity_tolerance_m_s: float = Field(default=0.1, gt=0)
     mass_tolerance_kg: float = Field(default=0.01, gt=0)
     minimum_distance_tolerance_km: float = Field(default=0.001, ge=0)
+    spiral_element_tolerance: float = Field(default=0.02, gt=0)
 
     @model_validator(mode="after")
     def validate_finite_tolerances(self) -> "TrajectoryVerificationRequest":
         settings = (
+            self.spiral_element_tolerance,
             self.maximum_integration_step_seconds,
             self.trajectory_position_tolerance_m,
             self.trajectory_velocity_tolerance_m_s,

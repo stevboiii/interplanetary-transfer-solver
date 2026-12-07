@@ -1,14 +1,13 @@
 import math
 
-import casadi as ca
 import numpy as np
 import pytest
 
 from app.ephemeris import Body
 from app.optimization import TransferOptimizer
 from app.orbits import OrbitService
-from app.propulsion import STANDARD_GRAVITY_M_S2
 from app.schemas import TransferOptimizationRequest
+from app.multiphase import MultiPhaseTranscription
 from app.screening import ScreeningResult
 
 
@@ -95,90 +94,48 @@ def build_request() -> TransferOptimizationRequest:
     )
 
 
-def test_lambert_initial_guess_matches_orbit_boundaries_and_mass_history() -> None:
+def multiphase_request() -> TransferOptimizationRequest:
+    return build_request().model_copy(
+        update={"arrival_utc": str(600 * 86400), "dry_mass_kg": 500.0}
+    )
+
+
+def test_multiphase_setup_places_spirals_between_endpoint_orbits_and_switch() -> None:
     ephemeris = CircularEphemeris()
     optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
-    request = build_request()
+    request = multiphase_request()
     transfer = optimizer.prepare_transfer(request)
-    target_semimajor_axis = MARS.reference_radius_km + request.target_orbit.altitude_km
-    roots = [0.0, *ca.collocation_points(3, "radau")]
+    transcription = MultiPhaseTranscription(optimizer, request, transfer)
 
-    seed = optimizer._build_lambert_collocation_seed(
-        request,
-        transfer,
-        target_semimajor_axis,
-        request.mesh_elements,
-        roots,
-    )
+    setup = transcription.build_setup()
+    transcription.build_seed(setup, 0.0)
 
-    np.testing.assert_allclose(
-        seed.states_by_time[0.0][:6],
-        transfer.departure_state[:6],
-        atol=1e-7,
+    escape, capture = setup.escape, setup.capture
+    assert escape is not None and capture is not None
+    max_acceleration = 0.5 / (request.dry_mass_kg * 1000)
+    assert escape.switch_p == pytest.approx(
+        math.sqrt(0.01 * EARTH.gravitational_parameter_km3_s2 / max_acceleration)
     )
-    expected_terminal = optimizer.target_state_numeric(
-        transfer,
-        target_semimajor_axis,
-        seed.arrival_phase,
+    # The default 1.1 R clearance lies above a 300 km parking orbit, so the
+    # spiral is only required to stay above (almost) its starting periapsis.
+    assert escape.clearance_radius == pytest.approx(0.995 * (EARTH.reference_radius_km + 300))
+    assert capture.clearance_radius == pytest.approx(1.1 * MARS.reference_radius_km)
+    assert escape.seed.elements_at(escape.seed.duration)[0] == pytest.approx(
+        escape.switch_p, rel=1e-6
     )
     np.testing.assert_allclose(
-        seed.states_by_time[1.0][:6],
-        expected_terminal,
-        atol=1e-7,
+        capture.seed.elements_at(capture.seed.duration), capture.fixed_elements, atol=1e-9
     )
-    assert 0.0 <= seed.arrival_phase < 2.0 * math.pi
-    assert seed.activities[0] > 0
-    assert seed.activities[-1] > 0
-    assert 0.0 in seed.activities
-    assert all(0.0 <= activity <= 1.0 for activity in seed.activities)
-    assert all(
-        np.linalg.norm(direction) == pytest.approx(1.0)
-        for direction in seed.directions
-    )
-    mass_history = [
-        seed.states_by_time[time_value][6]
-        for time_value in sorted(seed.states_by_time)
-    ]
-    assert mass_history[0] == request.initial_mass_kg
-    assert all(
-        current <= previous
-        for previous, current in zip(mass_history, mass_history[1:])
-    )
-    assert min(mass_history) >= request.dry_mass_kg
-
-
-def test_variable_engine_seed_integrates_coupled_thrust_and_isp() -> None:
-    ephemeris = CircularEphemeris()
-    optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
-    request_data = build_request().model_dump()
-    request_data["propulsion"] = {
-        "kind": "variable",
-        "performance_points": [
-            {"thrust_newtons": 0.1, "specific_impulse_seconds": 2000},
-            {"thrust_newtons": 0.5, "specific_impulse_seconds": 4000},
-        ],
-    }
-    request = TransferOptimizationRequest.model_validate(request_data)
-    transfer = optimizer.prepare_transfer(request)
-    target_semimajor_axis = MARS.reference_radius_km + request.target_orbit.altitude_km
-    roots = [0.0, *ca.collocation_points(3, "radau")]
-
-    seed = optimizer._build_lambert_collocation_seed(
-        request,
-        transfer,
-        target_semimajor_axis,
-        request.mesh_elements,
-        roots,
-    )
-
-    assert seed.commands == (1.0,) * request.mesh_elements
-    expected_mass = request.initial_mass_kg - sum(seed.activities) * (
-        0.5
-        / (4000 * STANDARD_GRAVITY_M_S2)
-        * (transfer.end_et - transfer.start_et)
-        / request.mesh_elements
-    )
-    assert seed.states_by_time[1.0][6] == pytest.approx(expected_mass)
+    assert capture.seed.elements_at(0.0)[0] == pytest.approx(capture.switch_p, rel=1e-6)
+    assert request.initial_mass_kg > escape.seed.mass_at(escape.seed.duration)
+    assert capture.seed.mass_at(capture.seed.duration) >= request.dry_mass_kg
+    cruise = setup.cruise
+    assert 0 < cruise.escape_end_elapsed < cruise.capture_start_elapsed
+    assert setup.nbody_elements >= request.mesh_elements
+    times = [setup.seed_times[key] for key in sorted(setup.seed_times)]
+    assert all(later >= earlier for earlier, later in zip(times, times[1:]))
+    assert times[0] == pytest.approx(escape.seed.duration)
+    assert times[-1] == pytest.approx(600 * 86400 - capture.seed.duration)
 
 
 def test_optimizer_screens_out_underpowered_interplanetary_transfer() -> None:
@@ -200,9 +157,28 @@ def test_optimizer_screens_out_underpowered_interplanetary_transfer() -> None:
     )
 
 
-def test_optimizer_reports_lambert_seed_for_interplanetary_transfer(
-    monkeypatch: pytest.MonkeyPatch,
+def _fake_attempt(stage: str, multiplier: float | None) -> dict:
+    return {
+        "initial_guess_index": 0,
+        "initial_guess_method": "multi_phase_spiral_bridge",
+        "termination_status": "Solve_Succeeded",
+        "solver_converged": True,
+        "iterations": 10,
+        "final_iteration": None,
+        "iteration_trace": [],
+        "initial_guess_diagnostics": {},
+        "scaling": {},
+        "stage": stage,
+        "thrust_multiplier": multiplier,
+    }
+
+
+@pytest.mark.parametrize("multiplier", [3.0, 0.8])
+def test_multiphase_thrust_continuation_orchestration(
+    monkeypatch: pytest.MonkeyPatch, multiplier: float
 ) -> None:
+    from app import multiphase
+
     ephemeris = CircularEphemeris()
     optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
     monkeypatch.setattr(
@@ -210,43 +186,40 @@ def test_optimizer_reports_lambert_seed_for_interplanetary_transfer(
         "screen",
         lambda request, transfer: ScreeningResult(True, None, {"applied": False}),
     )
-    request = build_request().model_copy(
-        update={"mesh_elements": 4, "max_iterations": 100}
-    )
+    calls: list[tuple[str, object]] = []
 
-    result = optimizer.optimize(request)
+    def fake_solve(self, setup, guess_index, stage=multiphase.MAXIMUM_MASS_STAGE,
+                   warm_values=None):
+        calls.append((stage, warm_values))
+        if stage == multiphase.MINIMUM_THRUST_STAGE:
+            return {
+                "attempt": _fake_attempt(stage, multiplier),
+                "candidate": None,
+                "values": [np.array([1.0, 2.0]), np.array([5.0])],
+                "thrust_scaled_positions": [0],
+            }
+        return {"attempt": _fake_attempt(stage, None), "candidate": None}
 
-    assert result["optimizer"]["initial_guess_method"] == (
-        "lambert_nbody_finite_thrust"
-    )
-    assert result["initial_guess_attempts"][0]["initial_guess_method"] == (
-        "lambert_nbody_finite_thrust"
-    )
-    diagnostics = result["solver"]["initial_guess_diagnostics"]
-    assert diagnostics["method"] == "lambert_nbody_finite_thrust"
-    assert diagnostics["maximum_position_defect_km"] >= 0
-    assert diagnostics["maximum_velocity_defect_km_s"] >= 0
-    assert diagnostics["maximum_mass_defect_kg"] >= 0
-    assert diagnostics["initial_position_residual_km"] == pytest.approx(0)
-    assert diagnostics["initial_velocity_residual_km_s"] == pytest.approx(0)
-    assert diagnostics["maximum_thrust_bound_violation_newtons"] == 0
-    assert diagnostics["dry_mass_violation_kg"] == 0
-    defects = result["solver"]["final_defect_diagnostics"]
-    assert defects["available"] is True
-    assert set(defects["worst_by_quantity"]) == {"position", "velocity", "mass"}
-    scaling = result["optimizer"]["scaling"]
-    assert scaling["length_scale_km"] == pytest.approx(149597870.7)
-    assert scaling["time_scale_seconds"] == pytest.approx(
-        math.sqrt(149597870.7**3 / SUN.gravitational_parameter_km3_s2)
-    )
-    assert scaling["mass_scale_kg"] == 1000
-    target_radius = MARS.reference_radius_km + 500
-    assert scaling["terminal_constraint_units"] == {
-        "position_km": pytest.approx(target_radius),
-        "velocity_km_s": pytest.approx(
-            math.sqrt(MARS.gravitational_parameter_km3_s2 / target_radius)
-        ),
-    }
+    monkeypatch.setattr(multiphase.MultiPhaseTranscription, "solve", fake_solve)
+
+    result = optimizer.optimize(multiphase_request())
+
+    assert result["optimizer"]["transcription"] == multiphase.TRANSCRIPTION
+    assert result["status"] == "infeasible"
+    assert result["metrics"] is None
+    if multiplier > 1:
+        assert [stage for stage, _ in calls] == [multiphase.MINIMUM_THRUST_STAGE]
+        assert "3 times the available thrust" in result["reason"]
+    else:
+        assert [stage for stage, _ in calls] == [
+            multiphase.MINIMUM_THRUST_STAGE,
+            multiphase.MAXIMUM_MASS_STAGE,
+        ]
+        warm = calls[1][1]
+        np.testing.assert_allclose(warm[0], [0.8, 1.6])
+        np.testing.assert_allclose(warm[1], [5.0])
+        continuation = result["initial_guess_attempts"][1]["continuation"]
+        assert continuation["minimum_thrust_stage"]["thrust_multiplier"] == 0.8
 
 
 def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> None:
