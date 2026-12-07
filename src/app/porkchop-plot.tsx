@@ -10,6 +10,10 @@ const AXIS_TICKS = Array.from({ length: 5 }, (_, index) =>
   Math.round((index * (GRID_SIZE - 1)) / 4),
 );
 const LOW_PROPELLANT_RGB = [8, 48, 107];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
 const MID_PROPELLANT_RGB = [245, 245, 245];
 const HIGH_PROPELLANT_RGB = [127, 0, 0];
 

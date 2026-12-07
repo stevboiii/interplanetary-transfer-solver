@@ -300,8 +300,9 @@ The formulation assumes fixed departure and arrival epochs, a fixed departure
 state, a free arrival true anomaly on the specified target orbit, prescribed
 ephemerides, Newtonian point-mass gravity, and piecewise-constant controls. It
 does not include atmospheric forces, finite body shape, shadowing, thermal or
-engine warm-up constraints, or discrete engine switching. Lambert's problem is
-not used by either transcription.
+engine warm-up constraints, or discrete engine switching. Lambert's problem
+appears only in the multi-phase initial guess (the blended cruise bridge of
+§9.6); it is never imposed as a constraint.
 
 ### 8.1 Endpoint orbits and the single-phase mesh
 
@@ -608,14 +609,31 @@ bridge typically needs two to five times the available thrust. Each attempt
 therefore solves two NLPs:
 
 1. **Minimum-thrust stage.** Thrust acceleration in phase H is multiplied by a
-   decision variable \(k\geq0.01\), and mass flow is not. The spirals use the
+   decision variable \(k\geq0.9\), and mass flow is not. The spirals use the
    real engine, because their seeds are exact integrations at 0.95 throttle and
-   are already consistent. The objective is
-   \(\min\ k-0.01\,\hat m_f\). The seed sets \(k\) to 1.1 times its largest
+   are already consistent. The objective is \(\min\ k\). The seed sets \(k\) to 1.1 times its largest
    thrust demand, so the seed's thrust is attainable. If the converged
    \(k^*>1+10^{-6}\), no transfer exists for this time of flight in the
    neighborhood of the seed. The result is `infeasible`, and its `reason`
-   states the thrust multiple required.
+   states the thrust multiple required. The floor 0.9 ends the stage once a
+   transfer with a 10% thrust margin is found. Stage 1 does not need the true
+   minimum thrust, and without the floor IPOPT spent hundreds of iterations
+   refining \(k\) below 1 at a barrier parameter of \(10^{-8}\). The objective
+   has no mass term. A tiebreak \(-0.01\,\hat m_f\) made the stage a
+   fuel-optimal solve once \(k\) reached the floor, which duplicated stage 2
+   and converged as slowly.
+   An IPOPT iteration callback (`FeasibleThrustStop`) ends the stage at the
+   first iterate that satisfies every constraint to \(10^{-7}\) with
+   \(k\leq1+10^{-6}\). The termination status is then
+   `User_Requested_Stop`, and the attempt's `stopped_at_feasible_thrust` is
+   true. In the Earth–Mars test, IPOPT otherwise kept iterating with
+   \(kpprox0.92\) and primal violation \(3	imes10^{-8}\) because the dual
+   residual stayed near \(10^2\).
+   If IPOPT stops without converging but the last iterate satisfies every
+   constraint to \(10^{-7}\), that iterate is kept. With \(k\leq1\) it
+   seeds stage 2. With \(k>1\) the result is `failed`, and its `reason`
+   gives the thrust multiple reached and says that a lower multiple was not
+   ruled out.
 2. **Maximum-mass stage.** \(k=1\) and \(\min -\hat m_f\), warm-started from
    stage 1 with the n-body thrust controls multiplied by \(k^*\). The
    delivered thrust \(k^*\bar T\mathbf u\) is unchanged, so the warm start

@@ -64,12 +64,22 @@ requirements, and execution duration are supported. The frontend shall
 communicate with the backend through API requests.
 
 The initial implementation shall not require a database, user accounts,
-persistent server-side result storage, or a background job queue.
-Results may be held in browser memory during the session and exported by
-the user. The backend shall return either a completed result or a clear
-timeout/error response. If measured optimization workloads exceed the
-hosting platform's limits, a separately hosted computational service may
-be introduced later.
+persistent server-side result storage, or a durable job queue. Results
+may be held in browser memory during the session and exported by the
+user.
+
+A grid point can take longer than the hosting proxy or browser will hold
+an HTTP request open (about five minutes), so the porkchop grid runs as
+an in-memory job: `POST /optimization/grid/jobs` starts it and returns a
+job id at once, and the frontend polls `GET /optimization/grid/jobs/{id}`
+for progress and results. The job runs in a separate spawned worker
+process, not a server thread, so native solver and propagator code
+(IPOPT, TudatPy) cannot starve the web server and delay its answers to
+polls. A slow or dropped poll is retried; the analysis is reported as
+failed only after polls keep failing for two minutes, or if the worker
+process dies. A job does not survive a backend restart. If measured
+optimization workloads exceed the hosting platform's limits, a
+separately hosted computational service may be introduced later.
 
 A minimal deployment experiment shall be performed early to test
 installation and execution of CasADi, IPOPT, TudatPy, and required SPICE

@@ -26,6 +26,10 @@ const bodies = [
 ];
 const gridSize = 5;
 const totalGridPoints = gridSize * gridSize;
+// A status poll should answer in milliseconds; give up on one after 30 s and
+// end the analysis only if polls keep failing for two minutes.
+const GRID_POLL_TIMEOUT_MS = 30_000;
+const GRID_POLL_GIVE_UP_MS = 120_000;
 
 function Field({
   label,
@@ -475,6 +479,7 @@ export function SimulatorWorkspace() {
       }
       const jobId = started.job_id;
       let stopSent = false;
+      let pollFailingSince: number | null = null;
       while (true) {
         if (stopRequested.current && !stopSent) {
           const stopResponse = await fetch(
@@ -486,14 +491,45 @@ export function SimulatorWorkspace() {
           }
           stopSent = true;
         }
-        const statusResponse = await fetch(
-          `${backendUrl}/optimization/grid/jobs/${jobId}`,
-          { cache: "no-store" },
-        );
-        if (!statusResponse.ok) {
-          throw new Error(await responseError(statusResponse));
+        // The job keeps running on the backend between polls, so one slow or
+        // dropped status request is not a failure: time it out and try again,
+        // and give up only after the backend has been unreachable for a while.
+        let job: unknown;
+        try {
+          const statusResponse = await fetch(
+            `${backendUrl}/optimization/grid/jobs/${jobId}`,
+            {
+              cache: "no-store",
+              signal: AbortSignal.timeout(GRID_POLL_TIMEOUT_MS),
+            },
+          );
+          if (statusResponse.status === 404) {
+            throw new Error(
+              "The backend no longer knows this grid analysis; it may have restarted. Retry the analysis.",
+            );
+          }
+          if (!statusResponse.ok && statusResponse.status < 500) {
+            throw new Error(await responseError(statusResponse));
+          }
+          if (!statusResponse.ok) {
+            throw new TypeError(await responseError(statusResponse));
+          }
+          job = await statusResponse.json();
+          pollFailingSince = null;
+        } catch (pollError) {
+          const transient =
+            pollError instanceof TypeError ||
+            (pollError instanceof DOMException &&
+              (pollError.name === "TimeoutError" ||
+                pollError.name === "AbortError"));
+          if (!transient) throw pollError;
+          pollFailingSince ??= Date.now();
+          if (Date.now() - pollFailingSince > GRID_POLL_GIVE_UP_MS) {
+            throw new TypeError("Grid job status unavailable.");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
         }
-        const job = await statusResponse.json();
         if (!isRecord(job)) {
           throw new Error("The backend returned an invalid grid job status.");
         }

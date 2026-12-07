@@ -157,12 +157,14 @@ def test_optimizer_screens_out_underpowered_interplanetary_transfer() -> None:
     )
 
 
-def _fake_attempt(stage: str, multiplier: float | None) -> dict:
+def _fake_attempt(stage: str, multiplier: float | None, converged: bool = True) -> dict:
     return {
         "initial_guess_index": 0,
         "initial_guess_method": "multi_phase_spiral_bridge",
-        "termination_status": "Solve_Succeeded",
-        "solver_converged": True,
+        "termination_status": (
+            "Solve_Succeeded" if converged else "Maximum_Iterations_Exceeded"
+        ),
+        "solver_converged": converged,
         "iterations": 10,
         "final_iteration": None,
         "iteration_trace": [],
@@ -173,9 +175,11 @@ def _fake_attempt(stage: str, multiplier: float | None) -> dict:
     }
 
 
-@pytest.mark.parametrize("multiplier", [3.0, 0.8])
+@pytest.mark.parametrize(
+    ("multiplier", "converged"), [(3.0, True), (0.8, True), (1.7, False)]
+)
 def test_multiphase_thrust_continuation_orchestration(
-    monkeypatch: pytest.MonkeyPatch, multiplier: float
+    monkeypatch: pytest.MonkeyPatch, multiplier: float, converged: bool
 ) -> None:
     from app import multiphase
 
@@ -193,7 +197,7 @@ def test_multiphase_thrust_continuation_orchestration(
         calls.append((stage, warm_values))
         if stage == multiphase.MINIMUM_THRUST_STAGE:
             return {
-                "attempt": _fake_attempt(stage, multiplier),
+                "attempt": _fake_attempt(stage, multiplier, converged),
                 "candidate": None,
                 "values": [np.array([1.0, 2.0]), np.array([5.0])],
                 "thrust_scaled_positions": [0],
@@ -205,11 +209,12 @@ def test_multiphase_thrust_continuation_orchestration(
     result = optimizer.optimize(multiphase_request())
 
     assert result["optimizer"]["transcription"] == multiphase.TRANSCRIPTION
-    assert result["status"] == "infeasible"
+    assert result["status"] == ("infeasible" if converged else "failed")
     assert result["metrics"] is None
     if multiplier > 1:
         assert [stage for stage, _ in calls] == [multiphase.MINIMUM_THRUST_STAGE]
-        assert "3 times the available thrust" in result["reason"]
+        assert f"{multiplier:.3g} times the available thrust" in result["reason"]
+        assert ("not ruled out" in result["reason"]) is (not converged)
     else:
         assert [stage for stage, _ in calls] == [
             multiphase.MINIMUM_THRUST_STAGE,

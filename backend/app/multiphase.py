@@ -56,7 +56,8 @@ SUNDMAN_STEP_FOR_SEED = 0.02
 MAXIMUM_LOG_TIME_SCALE_CHANGE = 0.4
 MINIMUM_THRUST_STAGE = "minimum_thrust"
 MAXIMUM_MASS_STAGE = "maximum_final_mass"
-MINIMUM_THRUST_MASS_WEIGHT = 0.01
+THRUST_MULTIPLIER_FLOOR = 0.9
+"""Stage 1 stops lowering k here: it only needs a feasible point with margin."""
 SPIRAL_SEED_THROTTLE = 0.95
 SEED_THRUST_SAMPLES = 9
 THROTTLE_SEED_MARGIN = 0.3
@@ -964,12 +965,12 @@ class MultiPhaseTranscription:
                 initial_values.append((commands[element], command_seed))
         if minimum_thrust_stage:
             initial_values.append((multiplier, seed_multiplier))
-            inequalities.append(multiplier - 0.01)
+            inequalities.append(multiplier - THRUST_MULTIPLIER_FLOOR)
 
         opti.subject_to(ca.vertcat(*equalities) == 0)
         opti.subject_to(ca.vertcat(*inequalities) >= 0)
         if minimum_thrust_stage:
-            opti.minimize(multiplier - MINIMUM_THRUST_MASS_WEIGHT * final_mass_scaled)
+            opti.minimize(multiplier)
         else:
             opti.minimize(-final_mass_scaled)
         for variable, value in initial_values:
@@ -981,7 +982,7 @@ class MultiPhaseTranscription:
         initial_guess_diagnostics = {
             "method": (
                 "minimum_thrust_stage_solution" if warm_values is not None
-                else "edelbaum_spirals_with_tangential_tails_and_hermite_cruise"
+                else "edelbaum_spirals_with_tangential_tails_and_bridge_cruise"
             ),
             **self._defect_diagnostics(
                 lambda expression: opti.value(expression, opti.initial()),
@@ -989,20 +990,27 @@ class MultiPhaseTranscription:
                 labels,
             ),
         }
-        opti.solver(
-            "ipopt",
-            {
-                "print_time": False,
-                "detect_simple_bounds": True,
-                "ipopt.print_level": 0,
-                "ipopt.max_iter": request.max_iterations,
-                "ipopt.nlp_scaling_method": "gradient-based",
-                "ipopt.nlp_scaling_max_gradient": 10.0,
-                "ipopt.tol": 1e-9,
-                "ipopt.constr_viol_tol": FEASIBILITY_TOLERANCE,
-                "ipopt.acceptable_tol": 1e-7,
-            },
-        )
+        solver_options: dict[str, Any] = {
+            "print_time": False,
+            "detect_simple_bounds": True,
+            "ipopt.print_level": 0,
+            "ipopt.max_iter": request.max_iterations,
+            "ipopt.nlp_scaling_method": "gradient-based",
+            "ipopt.nlp_scaling_max_gradient": 10.0,
+            "ipopt.tol": 1e-9,
+            "ipopt.constr_viol_tol": FEASIBILITY_TOLERANCE,
+            "ipopt.acceptable_tol": 1e-7,
+        }
+        stop_callback = None
+        if minimum_thrust_stage:
+            # Stage 1 only has to find a feasible transfer at k <= 1; stop at
+            # the first such iterate instead of converging the minimum of k.
+            stop_callback = FeasibleThrustStop(
+                opti.x, opti.g, ca.vertcat(*equalities), ca.vertcat(*inequalities),
+                multiplier,
+            )
+            solver_options["iteration_callback"] = stop_callback
+        opti.solver("ipopt", solver_options)
         variables = {
             "escape": escape,
             "capture": capture,
@@ -1056,11 +1064,30 @@ class MultiPhaseTranscription:
         if error is not None:
             attempt["error"] = error
         if minimum_thrust_stage:
+            attempt["stopped_at_feasible_thrust"] = bool(
+                stop_callback is not None and stop_callback.stopped
+            )
             attempt["seed_thrust_multiplier"] = seed_multiplier
             attempt["thrust_multiplier"] = float(
                 np.asarray(value_of(multiplier), dtype=float).reshape(-1)[0]
             )
-        if solution is None:
+        if minimum_thrust_stage:
+            # Stage 1 only needs a feasible point: keep an unconverged iterate
+            # when it satisfies every constraint.
+            try:
+                violation = max(
+                    float(np.max(np.abs(np.concatenate(batch_values(value_of, equalities))))),
+                    max(0.0, -float(np.min(np.concatenate(
+                        batch_values(value_of, inequalities)
+                    )))),
+                )
+            except (RuntimeError, ValueError):
+                violation = float("inf")
+            attempt["maximum_constraint_violation"] = violation
+            attempt["feasible"] = violation <= FEASIBILITY_TOLERANCE
+            if solution is None and not attempt["feasible"]:
+                return {"attempt": attempt, "candidate": None, "values": None}
+        if solution is None and not minimum_thrust_stage:
             return {"attempt": attempt, "candidate": None, "values": None}
         if minimum_thrust_stage:
             scaled_ids = {id(item) for item in thrust_controls}
@@ -1597,6 +1624,60 @@ class MultiPhaseTranscription:
         }
 
 
+class FeasibleThrustStop(ca.Callback):
+    """IPOPT iteration callback: stop once every constraint holds to
+    ``FEASIBILITY_TOLERANCE`` and the thrust multiplier is at most 1."""
+
+    def __init__(
+        self, x: Any, g: Any, equalities: Any, inequalities: Any, multiplier: Any
+    ) -> None:
+        ca.Callback.__init__(self)
+        self._sizes = (x.numel(), g.numel())
+        self._check = ca.Function(
+            "feasible_thrust_check",
+            [x],
+            [
+                ca.fmax(
+                    ca.mmax(ca.fabs(equalities)),
+                    ca.fmax(0, -ca.mmin(inequalities)),
+                ),
+                multiplier,
+            ],
+        )
+        self.stopped = False
+        self.construct("feasible_thrust_stop", {})
+
+    def get_n_in(self) -> int:
+        return ca.nlpsol_n_out()
+
+    def get_n_out(self) -> int:
+        return 1
+
+    def get_name_in(self, index: int) -> str:
+        return ca.nlpsol_out(index)
+
+    def get_name_out(self, index: int) -> str:
+        return "stop"
+
+    def get_sparsity_in(self, index: int) -> Any:
+        name = ca.nlpsol_out(index)
+        if name == "f":
+            return ca.Sparsity.scalar()
+        if name in ("x", "lam_x"):
+            return ca.Sparsity.dense(self._sizes[0])
+        if name in ("g", "lam_g"):
+            return ca.Sparsity.dense(self._sizes[1])
+        return ca.Sparsity(0, 0)
+
+    def eval(self, arguments: list[Any]) -> list[Any]:
+        violation, multiplier = self._check(arguments[0])
+        self.stopped = (
+            float(violation) <= FEASIBILITY_TOLERANCE
+            and float(multiplier) <= THRUST_MULTIPLIER_FEASIBLE
+        )
+        return [1 if self.stopped else 0]
+
+
 def batch_values(
     value_of: Callable[[Any], Any], expressions: list[Any]
 ) -> list[np.ndarray]:
@@ -1629,15 +1710,25 @@ def solve_multiphase(
         transcription.build_seed(setup, guess_longitude(guess_index))
         first = transcription.solve(setup, guess_index, MINIMUM_THRUST_STAGE)
         attempts.append(first["attempt"])
+        multiplier = first["attempt"].get("thrust_multiplier")
         if first["values"] is None:
-            reasons.append("The minimum-thrust continuation stage did not converge.")
-            continue
-        multiplier = first["attempt"]["thrust_multiplier"]
-        if multiplier > THRUST_MULTIPLIER_FEASIBLE:
             reasons.append(
-                f"The transfer needs {multiplier:.3g} times the available thrust "
-                "for this time of flight (minimum-thrust stage)."
+                "The minimum-thrust continuation stage did not reach a feasible point."
             )
+            continue
+        if multiplier > THRUST_MULTIPLIER_FEASIBLE:
+            if first["attempt"]["solver_converged"]:
+                reasons.append(
+                    f"The transfer needs {multiplier:.3g} times the available thrust "
+                    "for this time of flight (minimum-thrust stage)."
+                )
+            else:
+                reasons.append(
+                    "The minimum-thrust stage stopped "
+                    f"({first['attempt']['termination_status']}) at a feasible "
+                    f"transfer needing {multiplier:.3g} times the available thrust; "
+                    "a lower multiple was not ruled out."
+                )
             continue
         # Keep the stage-1 trajectory at k = 1: thrust k*u becomes u.
         warm_values = [np.array(value, copy=True) for value in first["values"]]
