@@ -148,10 +148,14 @@ class PorkchopGridService:
                         "verification_status": "not_eligible",
                         "feasible": False,
                         "reason": (
-                            "IPOPT detected an infeasible optimization problem."
-                            if solver_detected_infeasibility
-                            else "The optimizer did not find a feasible trajectory."
+                            optimization_result.get("reason")
+                            or (
+                                "IPOPT detected an infeasible optimization problem."
+                                if solver_detected_infeasibility
+                                else "The optimizer did not find a feasible trajectory."
+                            )
                         ),
+                        "screening": optimization_result.get("screening"),
                         "solver_diagnostics": solver_diagnostics,
                     }
                 )

@@ -22,6 +22,7 @@ from app.propulsion import (
     STANDARD_GRAVITY_M_S2,
     VariablePerformanceEngine,
 )
+from app.screening import ScreeningResult, screen_transfer
 from app.schemas import (
     ConstantPropulsionRequest,
     TransferOptimizationRequest,
@@ -33,7 +34,6 @@ COLLOCATION_DEGREE = 3
 PATH_CHECK_FRACTIONS = (0.25, 0.5, 0.75)
 FEASIBILITY_TOLERANCE = 1e-7
 ASTRONOMICAL_UNIT_KM = 149_597_870.7
-CONTROL_NORM_SMOOTHING = 1e-6
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,9 @@ class TransferOptimizer:
         warm_start: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         transfer = self.prepare_transfer(request)
+        screening = self.screen(request, transfer)
+        if not screening.passed:
+            return self._screened_result(request, transfer, screening)
         attempts: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
 
@@ -126,7 +129,7 @@ class TransferOptimizer:
                     "unknown",
                 ),
                 "engine_control_model": (
-                    "bounded_thrust_vector_with_smoothed_norm_mass_flow"
+                    "thrust_vector_with_throttle_slack"
                 ),
                 "path_constraint_samples_per_element": (
                     COLLOCATION_DEGREE + len(PATH_CHECK_FRACTIONS)
@@ -147,6 +150,9 @@ class TransferOptimizer:
                 "initial_guess_diagnostics": solver_attempt[
                     "initial_guess_diagnostics"
                 ],
+                "final_defect_diagnostics": solver_attempt.get(
+                    "final_defect_diagnostics"
+                ),
                 "attempts": [
                     {
                         "initial_guess_index": attempt["initial_guess_index"],
@@ -158,6 +164,9 @@ class TransferOptimizer:
                         "initial_guess_diagnostics": attempt[
                             "initial_guess_diagnostics"
                         ],
+                        "final_defect_diagnostics": attempt.get(
+                            "final_defect_diagnostics"
+                        ),
                     }
                     for attempt in attempts
                 ],
@@ -224,6 +233,82 @@ class TransferOptimizer:
                 ),
             },
             "trajectory": best["trajectory"] if best else None,
+            "screening": screening.estimate,
+        }
+
+    def screen(
+        self,
+        request: TransferOptimizationRequest,
+        transfer: PreparedTransfer,
+    ) -> ScreeningResult:
+        return screen_transfer(
+            ephemeris=self.ephemeris,
+            start_et=transfer.start_et,
+            end_et=transfer.end_et,
+            departure_body=transfer.departure_body,
+            arrival_body=transfer.arrival_body,
+            departure_semimajor_axis_km=(
+                transfer.departure_body.reference_radius_km
+                + request.departure_orbit.altitude_km
+            ),
+            target_semimajor_axis_km=(
+                transfer.arrival_body.reference_radius_km
+                + request.target_orbit.altitude_km
+            ),
+            initial_mass_kg=request.initial_mass_kg,
+            dry_mass_kg=request.dry_mass_kg,
+            propulsion=transfer.propulsion,
+        )
+
+    def _screened_result(
+        self,
+        request: TransferOptimizationRequest,
+        transfer: PreparedTransfer,
+        screening: ScreeningResult,
+    ) -> dict[str, Any]:
+        return {
+            "status": "infeasible",
+            "optimization_status": "screened",
+            "verification_status": "not_eligible",
+            "reason": screening.reason,
+            "screening": screening.estimate,
+            "departure_utc": request.departure_utc,
+            "arrival_utc": request.arrival_utc,
+            "departure_body": transfer.departure_body.key,
+            "arrival_body": transfer.arrival_body.key,
+            "frame": "J2000",
+            "origin": "SOLAR SYSTEM BARYCENTER",
+            "force_bodies": [body.key for body in transfer.force_bodies],
+            "optimizer": None,
+            "solver": {
+                "name": "IPOPT",
+                "termination_status": "not_run",
+                "converged": False,
+                "iterations": 0,
+                "final_iteration": None,
+                "iteration_trace": [],
+                "initial_guess_diagnostics": None,
+                "attempts": [],
+            },
+            "feasibility": {
+                "passed": False,
+                "maximum_constraint_violation": None,
+                "terminal_position_residual_km": None,
+                "terminal_velocity_residual_km_s": None,
+                "minimum_mass_kg": None,
+                "minimum_distance_margin_km": None,
+                "tolerance": FEASIBILITY_TOLERANCE,
+            },
+            "initial_guess_attempts": [],
+            "metrics": None,
+            "arrival_phase": None,
+            "minimum_distance": None,
+            "control_history": None,
+            "propulsion": {
+                "kind": transfer.propulsion.kind,
+                "standard_gravity_m_s2": STANDARD_GRAVITY_M_S2,
+            },
+            "trajectory": None,
         }
 
     def optimize_with_warm_start(
@@ -239,6 +324,10 @@ class TransferOptimizer:
         warm_start: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Solve grid points with bounded mesh continuation before the final mesh."""
+        transfer = self.prepare_transfer(request)
+        screening = self.screen(request, transfer)
+        if not screening.passed:
+            return self._screened_result(request, transfer, screening)
         continuation: list[dict[str, Any]] = []
         seed = warm_start
         for mesh_elements in range(4, request.mesh_elements, 4):
@@ -582,6 +671,15 @@ class TransferOptimizer:
             body_positions_at,
         )
         scaling = {
+            "terminal_constraint_units": {
+                "position_km": target_semimajor_axis,
+                "velocity_km_s": float(
+                    np.sqrt(
+                        transfer.arrival_body.gravitational_parameter_km3_s2
+                        / target_semimajor_axis
+                    )
+                ),
+            },
             "length_scale_km": position_scale,
             "time_scale_seconds": time_scale,
             "velocity_scale_km_s": velocity_scale,
@@ -603,6 +701,7 @@ class TransferOptimizer:
             for _ in range(element_count)
         ]
         thrust_controls = [opti.variable(3) for _ in range(element_count)]
+        throttles = [opti.variable() for _ in range(element_count)]
         commands = (
             [opti.variable() for _ in range(element_count)]
             if transfer.propulsion.kind == "variable"
@@ -632,18 +731,50 @@ class TransferOptimizer:
             )
         arrival_phase = opti.variable()
         equalities: list[Any] = []
+        equality_labels: list[dict[str, Any]] = []
         inequalities: list[Any] = []
         path_checks: list[
             tuple[Any, float, dict[str, np.ndarray]]
         ] = []
 
         equalities.append(states[0] - ca.DM(start_scaled))
-        equalities.append(states[-1][:6] - target_state(arrival_phase))
+        equality_labels.append({"kind": "initial_state"})
+        # Terminal rows are expressed in arrival-local units (target-orbit
+        # semimajor axis and circular speed) so the NLP tolerance means a
+        # physically meaningful residual at the arrival body.
+        terminal_position_unit = target_semimajor_axis
+        terminal_velocity_unit = float(
+            np.sqrt(
+                transfer.arrival_body.gravitational_parameter_km3_s2
+                / target_semimajor_axis
+            )
+        )
+        terminal_row_scale = ca.DM(
+            [position_scale / terminal_position_unit] * 3
+            + [velocity_scale / terminal_velocity_unit] * 3
+        )
+        equalities.append(
+            terminal_row_scale * (states[-1][:6] - target_state(arrival_phase))
+        )
+        equality_labels.append(
+            {
+                "kind": "terminal_orbit",
+                "_row_units": [terminal_position_unit] * 3
+                + [terminal_velocity_unit] * 3,
+            }
+        )
         inequalities.extend((arrival_phase, 2 * np.pi - arrival_phase))
 
         for element in range(element_count):
             thrust_control = thrust_controls[element]
-            inequalities.append(1 - ca.dot(thrust_control, thrust_control))
+            throttle = throttles[element]
+            inequalities.extend(
+                (
+                    throttle,
+                    1 - throttle,
+                    throttle**2 - ca.dot(thrust_control, thrust_control),
+                )
+            )
             if commands:
                 inequalities.extend((commands[element], 1 - commands[element]))
 
@@ -659,14 +790,11 @@ class TransferOptimizer:
             state: Any,
             normalized_time: float,
         ) -> None:
-            inequalities.extend(
-                (
-                    state[6] - request.dry_mass_kg / mass_scale,
-                    1 - state[6],
-                )
-            )
             body_positions = body_positions_at(normalized_time)
             path_checks.append((state, normalized_time, body_positions))
+            if normalized_time == 0.0:
+                return
+            inequalities.append(state[6] - request.dry_mass_kg / mass_scale)
             for body in transfer.force_bodies:
                 if (
                     (body.key == transfer.departure_body.key and normalized_time == 0.0)
@@ -715,6 +843,7 @@ class TransferOptimizer:
                 dynamics = self._dynamics(
                     collocation_state,
                     thrust_controls[element],
+                    throttles[element],
                     commands[element] if commands else None,
                     transfer,
                     body_positions_at(normalized_time),
@@ -727,6 +856,13 @@ class TransferOptimizer:
                     isp_curve,
                 )
                 equalities.append(step * dynamics - polynomial_derivative)
+                equality_labels.append(
+                    {
+                        "kind": "collocation",
+                        "element": element,
+                        "collocation_point": collocation_index,
+                    }
+                )
 
             next_state = sum(
                 (
@@ -736,6 +872,7 @@ class TransferOptimizer:
                 ca.MX.zeros(7, 1),
             )
             equalities.append(states[element + 1] - next_state)
+            equality_labels.append({"kind": "continuity", "element": element})
 
             for fraction in PATH_CHECK_FRACTIONS:
                 add_state_path_constraints(
@@ -792,6 +929,7 @@ class TransferOptimizer:
                 thrust_controls[element],
                 activity_initial * direction_initial,
             )
+            opti.set_initial(throttles[element], activity_initial)
             if commands:
                 command_initial = (
                     lambert_seed.commands[element]
@@ -815,6 +953,12 @@ class TransferOptimizer:
             solution = opti.solve()
         except RuntimeError as exc:
             stats = opti.stats()
+            final_defects = self._final_defect_diagnostics(
+                opti.debug.value,
+                equalities,
+                equality_labels,
+                scales,
+            )
             return None, {
                 "initial_guess_index": guess_index,
                 "solver_converged": False,
@@ -825,6 +969,7 @@ class TransferOptimizer:
                 "final_iteration": self._final_iteration_diagnostics(stats),
                 "iteration_trace": self._iteration_trace(stats),
                 "initial_guess_diagnostics": initial_guess_diagnostics,
+                "final_defect_diagnostics": final_defects,
                 "scaling": scaling,
                 "error": str(exc),
                 "feasible": False,
@@ -834,6 +979,12 @@ class TransferOptimizer:
             }
 
         stats = solution.stats()
+        final_defects = self._final_defect_diagnostics(
+            solution.value,
+            equalities,
+            equality_labels,
+            scales,
+        )
         equality_values = self._evaluated_values(solution, equalities)
         inequality_values = self._evaluated_values(solution, inequalities)
         maximum_equality_residual = (
@@ -893,6 +1044,21 @@ class TransferOptimizer:
             )
         )
         final_mass = float(terminal_state_value[6])
+        maximum_throttle_slack = max(
+            (
+                float(solution.value(throttles[element]))
+                - float(
+                    np.linalg.norm(
+                        np.asarray(
+                            solution.value(thrust_controls[element]),
+                            dtype=float,
+                        )
+                    )
+                )
+                for element in range(element_count)
+            ),
+            default=0.0,
+        )
         feasible = (
             solver_converged
             and maximum_violation <= FEASIBILITY_TOLERANCE
@@ -911,6 +1077,7 @@ class TransferOptimizer:
             "final_iteration": self._final_iteration_diagnostics(stats),
             "iteration_trace": self._iteration_trace(stats),
             "initial_guess_diagnostics": initial_guess_diagnostics,
+            "final_defect_diagnostics": final_defects,
             "scaling": scaling,
             "feasible": feasible,
             "maximum_constraint_violation": maximum_violation,
@@ -918,6 +1085,7 @@ class TransferOptimizer:
             "terminal_velocity_residual_km_s": terminal_velocity_residual,
             "minimum_mass_kg": minimum_mass,
             "minimum_distance_margin_km": minimum_distance_margin,
+            "maximum_throttle_slack": maximum_throttle_slack,
         }
         if not feasible:
             return None, attempt
@@ -1626,6 +1794,7 @@ class TransferOptimizer:
         self,
         state: Any,
         thrust_control: Any,
+        throttle: Any,
         command: Any,
         transfer: PreparedTransfer,
         body_positions: dict[str, np.ndarray],
@@ -1663,11 +1832,7 @@ class TransferOptimizer:
             / (mass_scale * state[6] * 1000.0)
             * thrust_control
         )
-        activity = ca.sqrt(
-            ca.dot(thrust_control, thrust_control)
-            + CONTROL_NORM_SMOOTHING**2
-        )
-        mass_flow = -activity * thrust / (
+        mass_flow = -throttle * thrust / (
             specific_impulse * STANDARD_GRAVITY_M_S2
         )
         duration_scaled = duration / time_scale
@@ -2014,6 +2179,65 @@ class TransferOptimizer:
             "lg(mu)": log10(mu) if mu is not None and mu > 0 else None,
             "alpha_pr": last_value("alpha_pr"),
             "alpha_du": last_value("alpha_du"),
+        }
+
+    @staticmethod
+    def _final_defect_diagnostics(
+        value_of: Callable[[Any], Any],
+        equalities: list[Any],
+        labels: list[dict[str, Any]],
+        scales: np.ndarray,
+    ) -> dict[str, Any]:
+        """Locate the worst equality residuals of an iterate, scaled and physical."""
+        component_names = ("r0", "r1", "r2", "v0", "v1", "v2", "mass")
+        groups = {
+            "position": (range(0, 3), "km"),
+            "velocity": (range(3, 6), "km/s"),
+            "mass": (range(6, 7), "kg"),
+        }
+        worst: dict[str, dict[str, Any]] = {}
+        maximum_scaled = 0.0
+        maximum_scaled_location: dict[str, Any] | None = None
+        for expression, raw_label in zip(equalities, labels):
+            row_units = raw_label.get("_row_units")
+            label = {
+                key: value
+                for key, value in raw_label.items()
+                if not key.startswith("_")
+            }
+            try:
+                values = np.asarray(value_of(expression), dtype=float).reshape(-1)
+            except (RuntimeError, ValueError):
+                return {"available": False}
+            for component, scaled_value in enumerate(values):
+                magnitude = abs(float(scaled_value))
+                if magnitude > maximum_scaled:
+                    maximum_scaled = magnitude
+                    maximum_scaled_location = {
+                        **label,
+                        "component": component_names[component],
+                    }
+                for group, (components, unit) in groups.items():
+                    if component not in components:
+                        continue
+                    physical = magnitude * float(
+                        row_units[component]
+                        if row_units is not None
+                        else scales[component]
+                    )
+                    if physical > worst.get(group, {}).get("physical", -1.0):
+                        worst[group] = {
+                            **label,
+                            "component": component_names[component],
+                            "scaled": magnitude,
+                            "physical": physical,
+                            "unit": unit,
+                        }
+        return {
+            "available": True,
+            "maximum_scaled_residual": maximum_scaled,
+            "maximum_scaled_location": maximum_scaled_location,
+            "worst_by_quantity": worst,
         }
 
     @staticmethod

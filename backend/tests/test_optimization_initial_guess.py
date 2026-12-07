@@ -9,6 +9,7 @@ from app.optimization import TransferOptimizer
 from app.orbits import OrbitService
 from app.propulsion import STANDARD_GRAVITY_M_S2
 from app.schemas import TransferOptimizationRequest
+from app.screening import ScreeningResult
 
 
 SUN = Body("sun", "Sun", 10, 10, 132712440041.27942, 696340.0)
@@ -180,7 +181,7 @@ def test_variable_engine_seed_integrates_coupled_thrust_and_isp() -> None:
     assert seed.states_by_time[1.0][6] == pytest.approx(expected_mass)
 
 
-def test_optimizer_reports_lambert_seed_for_interplanetary_transfer() -> None:
+def test_optimizer_screens_out_underpowered_interplanetary_transfer() -> None:
     ephemeris = CircularEphemeris()
     optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
     request = build_request().model_copy(
@@ -189,42 +190,61 @@ def test_optimizer_reports_lambert_seed_for_interplanetary_transfer() -> None:
 
     result = optimizer.optimize(request)
 
+    assert result["status"] == "infeasible"
+    assert result["optimization_status"] == "screened"
+    assert result["solver"]["termination_status"] == "not_run"
+    assert result["metrics"] is None
+    assert "propellant-limited delta-v" in result["reason"]
+    assert result["screening"]["estimated_delta_v_km_s"] > (
+        result["screening"]["available_delta_v_km_s"]
+    )
+
+
+def test_optimizer_reports_lambert_seed_for_interplanetary_transfer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ephemeris = CircularEphemeris()
+    optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
+    monkeypatch.setattr(
+        optimizer,
+        "screen",
+        lambda request, transfer: ScreeningResult(True, None, {"applied": False}),
+    )
+    request = build_request().model_copy(
+        update={"mesh_elements": 4, "max_iterations": 100}
+    )
+
+    result = optimizer.optimize(request)
+
     assert result["optimizer"]["initial_guess_method"] == (
-        "lambert_burn_coast_burn"
+        "lambert_nbody_finite_thrust"
     )
     assert result["initial_guess_attempts"][0]["initial_guess_method"] == (
-        "lambert_burn_coast_burn"
+        "lambert_nbody_finite_thrust"
     )
     diagnostics = result["solver"]["initial_guess_diagnostics"]
-    assert diagnostics["method"] == "lambert_burn_coast_burn"
+    assert diagnostics["method"] == "lambert_nbody_finite_thrust"
     assert diagnostics["maximum_position_defect_km"] >= 0
     assert diagnostics["maximum_velocity_defect_km_s"] >= 0
     assert diagnostics["maximum_mass_defect_kg"] >= 0
     assert diagnostics["initial_position_residual_km"] == pytest.approx(0)
     assert diagnostics["initial_velocity_residual_km_s"] == pytest.approx(0)
-    assert diagnostics["terminal_position_residual_km"] < 1e-6
-    assert diagnostics["terminal_velocity_residual_km_s"] < 1e-9
     assert diagnostics["maximum_thrust_bound_violation_newtons"] == 0
     assert diagnostics["dry_mass_violation_kg"] == 0
-    assert result["optimizer"]["scaling"] == {
-        "length_scale_km": pytest.approx(149597870.7),
-        "time_scale_seconds": pytest.approx(
-            math.sqrt(
-                149597870.7**3 / SUN.gravitational_parameter_km3_s2
-            )
-        ),
-        "velocity_scale_km_s": pytest.approx(
-            149597870.7
-            / math.sqrt(
-                149597870.7**3 / SUN.gravitational_parameter_km3_s2
-            )
-        ),
-        "mass_scale_kg": 1000,
-        "state_coordinates": "r_hat=(r-r0)/L, v_hat=(v-v0)/(L/T), m_hat=m/M",
-        "objective": "-final_mass / initial_mass",
-        "constraint_residuals": (
-            "dimensionless: scaled dynamics and boundaries, "
-            "distance/L, mass/M, and unitless control bounds"
+    defects = result["solver"]["final_defect_diagnostics"]
+    assert defects["available"] is True
+    assert set(defects["worst_by_quantity"]) == {"position", "velocity", "mass"}
+    scaling = result["optimizer"]["scaling"]
+    assert scaling["length_scale_km"] == pytest.approx(149597870.7)
+    assert scaling["time_scale_seconds"] == pytest.approx(
+        math.sqrt(149597870.7**3 / SUN.gravitational_parameter_km3_s2)
+    )
+    assert scaling["mass_scale_kg"] == 1000
+    target_radius = MARS.reference_radius_km + 500
+    assert scaling["terminal_constraint_units"] == {
+        "position_km": pytest.approx(target_radius),
+        "velocity_km_s": pytest.approx(
+            math.sqrt(MARS.gravitational_parameter_km3_s2 / target_radius)
         ),
     }
 

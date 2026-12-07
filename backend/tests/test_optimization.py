@@ -132,7 +132,7 @@ def test_optimizer_converges_with_multiple_initial_guesses() -> None:
     assert result["trajectory"][-1]["elapsed_seconds"] == 300
     assert result["optimizer"]["method"] == "direct collocation"
     assert result["optimizer"]["engine_control_model"] == (
-        "continuous_duty_cycle_relaxation"
+        "thrust_vector_with_throttle_slack"
     )
 
 

@@ -89,6 +89,14 @@ The user shall provide:
 The initial implementation shall support constant engine performance and
 variable engine performance.
 
+The first release supports **low-thrust engines only**: engines whose thrust
+acceleration is small compared with local gravity in the departure and target
+orbits, so that escape and capture are many-revolution spirals. The planned
+multi-phase formulation (formulation document, Section 9) models those spirals
+with orbit-averaged dynamics, which are not valid for short, high-thrust burns.
+When that formulation lands, the UI and request validation shall reject or
+clearly flag high-thrust inputs.
+
 ### 3.2 Constant-performance engine
 
 For a constant-performance engine, the user shall provide:
@@ -158,7 +166,11 @@ implemented.
 The initial orbit's departure phase must be defined. If the user does
 not supply an initial true anomaly, the application shall request one.
 The initial implementation requires a user-specified value so the
-departure orbit is fully configured for each departure epoch.
+departure orbit is fully configured for each departure epoch. Under the
+planned orbit-averaged escape phase, this value only sets the initial fast
+angle and has a negligible effect on a many-revolution spiral; the UI and
+documentation shall say so rather than imply that it fixes the departure
+geometry.
 
 ### 3.5 Departure and arrival bodies
 
@@ -292,6 +304,12 @@ verified solutions. Infeasible, failed, or unverified solutions shall be
 visually distinguished and shall not be assigned a misleading propellant
 value.
 
+Before optimizing, each point is screened with a low-thrust delta-v and
+burn-time estimate (formulation document, Section 5a). A point that is clearly
+out of reach is reported as infeasible with optimization status `screened`
+and a reason, without running the optimizer. A screened point is an
+engineering estimate, not a proof of infeasibility.
+
 Results shall be displayed progressively as calculations finish. The
 application should parallelize independent grid-point calculations where
 the hosting environment permits. Neighboring successful solutions may be
@@ -360,6 +378,13 @@ constraints against specified tolerances.
 A trajectory shall be marked as verified only if independent propagation
 confirms that it satisfies the required numerical tolerances. Keep
 optimization convergence and verification status as separate fields.
+
+For the planned orbit-averaged spiral phases, the optimizer's states are mean
+orbital elements, not osculating states. Verification of those phases shall
+propagate the osculating trajectory under the reconstructed steering and
+compare mean elements and phase-boundary states, using tolerances suited to
+averaging. The formulation document defines those tolerances when the phases
+are implemented.
 
 ## 9. Visualization and User Interface
 
