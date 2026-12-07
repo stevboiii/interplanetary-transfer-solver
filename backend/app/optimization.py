@@ -139,6 +139,7 @@ class TransferOptimizer:
                 "converged": solver_attempt["solver_converged"],
                 "iterations": solver_attempt["iterations"],
                 "final_iteration": solver_attempt["final_iteration"],
+                "iteration_trace": solver_attempt["iteration_trace"],
                 "nlp_scaling": {
                     "method": "gradient-based",
                     "maximum_gradient": 10.0,
@@ -153,6 +154,7 @@ class TransferOptimizer:
                         "iterations": attempt["iterations"],
                         "converged": attempt["solver_converged"],
                         "final_iteration": attempt["final_iteration"],
+                        "iteration_trace": attempt["iteration_trace"],
                         "initial_guess_diagnostics": attempt[
                             "initial_guess_diagnostics"
                         ],
@@ -230,6 +232,51 @@ class TransferOptimizer:
         warm_start: dict[str, Any],
     ) -> dict[str, Any]:
         return self.optimize(request, warm_start=warm_start)
+
+    def optimize_grid_point(
+        self,
+        request: TransferOptimizationRequest,
+        warm_start: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Solve grid points with bounded mesh continuation before the final mesh."""
+        continuation: list[dict[str, Any]] = []
+        seed = warm_start
+        for mesh_elements in range(4, request.mesh_elements, 4):
+            coarse_request = request.model_copy(
+                update={
+                    "mesh_elements": mesh_elements,
+                    "max_iterations": min(request.max_iterations, 1000),
+                    "initial_guess_count": 1,
+                }
+            )
+            coarse_result = self.optimize(coarse_request, warm_start=seed)
+            coarse_solver = coarse_result["solver"]
+            continuation.append(
+                {
+                    "mesh_elements": mesh_elements,
+                    "status": coarse_result["status"],
+                    "termination_status": coarse_solver["termination_status"],
+                    "iterations": coarse_solver["iterations"],
+                    "final_iteration": coarse_solver["final_iteration"],
+                    "iteration_trace": coarse_solver["iteration_trace"],
+                }
+            )
+            if coarse_result["status"] != "optimized":
+                break
+            seed = coarse_result
+
+        result = self.optimize(request, warm_start=seed)
+        result["solver"]["mesh_continuation"] = continuation + [
+            {
+                "mesh_elements": request.mesh_elements,
+                "status": result["status"],
+                "termination_status": result["solver"]["termination_status"],
+                "iterations": result["solver"]["iterations"],
+                "final_iteration": result["solver"]["final_iteration"],
+                "iteration_trace": result["solver"]["iteration_trace"],
+            }
+        ]
+        return result
 
     def prepare_transfer(
         self,
@@ -776,6 +823,7 @@ class TransferOptimizer:
                 ),
                 "iterations": int(stats.get("iter_count", 0)),
                 "final_iteration": self._final_iteration_diagnostics(stats),
+                "iteration_trace": self._iteration_trace(stats),
                 "initial_guess_diagnostics": initial_guess_diagnostics,
                 "scaling": scaling,
                 "error": str(exc),
@@ -861,6 +909,7 @@ class TransferOptimizer:
             "termination_status": str(stats.get("return_status", "unknown")),
             "iterations": int(stats.get("iter_count", 0)),
             "final_iteration": self._final_iteration_diagnostics(stats),
+            "iteration_trace": self._iteration_trace(stats),
             "initial_guess_diagnostics": initial_guess_diagnostics,
             "scaling": scaling,
             "feasible": feasible,
@@ -1886,6 +1935,56 @@ class TransferOptimizer:
                 for expression in expressions
             ]
         )
+
+    @staticmethod
+    def _iteration_trace(
+        stats: dict[str, Any],
+        limit: int = 50,
+    ) -> list[dict[str, int | float | None]]:
+        iteration_stats = stats.get("iterations")
+        if not isinstance(iteration_stats, dict):
+            return []
+
+        names = {
+            "objective": "obj",
+            "inf_pr": "inf_pr",
+            "inf_du": "inf_du",
+            "mu": "mu",
+            "alpha_pr": "alpha_pr",
+            "alpha_du": "alpha_du",
+        }
+        series: dict[str, np.ndarray] = {}
+        for label, key in names.items():
+            try:
+                series[label] = np.asarray(
+                    iteration_stats.get(key, []), dtype=float
+                ).reshape(-1)
+            except (TypeError, ValueError):
+                series[label] = np.array([], dtype=float)
+        count = max((values.size for values in series.values()), default=0)
+        start = max(0, count - limit)
+
+        def value(label: str, index: int) -> float | None:
+            values = series[label]
+            if index >= values.size or not isfinite(values[index]):
+                return None
+            return float(values[index])
+
+        trace = []
+        for index in range(start, count):
+            mu = value("mu", index)
+            trace.append(
+                {
+                    "iteration": index,
+                    "objective": value("objective", index),
+                    "inf_pr": value("inf_pr", index),
+                    "inf_du": value("inf_du", index),
+                    "lg(mu)": log10(mu) if mu is not None and mu > 0 else None,
+                    "alpha_pr": value("alpha_pr", index),
+                    "alpha_du": value("alpha_du", index),
+                }
+            )
+        return trace
 
     @staticmethod
     def _final_iteration_diagnostics(

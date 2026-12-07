@@ -126,6 +126,63 @@ function solverAttemptSummary(cell: PorkchopGridCell) {
     .join("; ");
 }
 
+function formatIterationValue(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toExponential(2)
+    : "—";
+}
+
+function IterationTraceDetails({ cell }: { cell: PorkchopGridCell }) {
+  const continuation = cell.solverDiagnostics?.mesh_continuation;
+  const finalTrace = cell.solverDiagnostics?.iteration_trace;
+  const groups = Array.isArray(continuation)
+    ? continuation.filter(isRecord).map((stage, index) => ({
+        label: `Mesh ${String(Reflect.get(stage, "mesh_elements"))} · ${String(Reflect.get(stage, "termination_status"))}`,
+        trace: Array.isArray(Reflect.get(stage, "iteration_trace"))
+          ? (Reflect.get(stage, "iteration_trace") as unknown[]).filter(isRecord)
+          : [],
+        key: index,
+      }))
+    : [
+        {
+          label: "Requested mesh",
+          trace: Array.isArray(finalTrace)
+            ? finalTrace.filter(isRecord)
+            : [],
+          key: 0,
+        },
+      ];
+  const visibleGroups = groups.filter((group) => group.trace.length > 0);
+  if (visibleGroups.length === 0) return <>—</>;
+  return (
+    <details>
+      <summary>View IPOPT trace</summary>
+      {visibleGroups.map((group) => (
+        <details key={`${cell.flatIndex}-${group.key}`}>
+          <summary>{group.label} · last {Math.min(group.trace.length, 12)}</summary>
+          <ol>
+            {group.trace.slice(-12).map((iteration, index) => (
+              <li key={`${cell.flatIndex}-${group.key}-${index}`}>
+                k={String(Reflect.get(iteration, "iteration"))}
+                {" · pr "}
+                {formatIterationValue(Reflect.get(iteration, "inf_pr"))}
+                {" · du "}
+                {formatIterationValue(Reflect.get(iteration, "inf_du"))}
+                {" · αp "}
+                {formatIterationValue(Reflect.get(iteration, "alpha_pr"))}
+                {" · αd "}
+                {formatIterationValue(Reflect.get(iteration, "alpha_du"))}
+                {" · lgμ "}
+                {formatIterationValue(Reflect.get(iteration, "lg(mu)"))}
+              </li>
+            ))}
+          </ol>
+        </details>
+      ))}
+    </details>
+  );
+}
+
 function describeCell(cell: PorkchopGridCell) {
   const status = cell.status.toUpperCase();
   const terminationStatus = ipoptTerminationStatus(cell);
@@ -307,6 +364,7 @@ export function PorkchopPlot({
                   <th scope="col">Result</th>
                   <th scope="col">IPOPT termination</th>
                   <th scope="col">Initial guess attempts</th>
+                  <th scope="col">Recent iterations</th>
                   <th scope="col">inf_pr</th>
                   <th scope="col">inf_du</th>
                   <th scope="col">objective</th>
@@ -341,6 +399,7 @@ export function PorkchopPlot({
                       {ipoptTerminationStatus(cell)}
                     </td>
                     <td>{solverAttemptSummary(cell)}</td>
+                    <td><IterationTraceDetails cell={cell} /></td>
                     <td>{finalIterationMetric(cell, "inf_pr")}</td>
                     <td>{finalIterationMetric(cell, "inf_du")}</td>
                     <td>{finalIterationMetric(cell, "objective")}</td>

@@ -87,7 +87,12 @@ class PorkchopGridService:
                 }
             )
             try:
-                if warm_start is not None and hasattr(
+                if hasattr(self.optimizer, "optimize_grid_point"):
+                    optimization_result = self.optimizer.optimize_grid_point(
+                        mission,
+                        warm_start=warm_start,
+                    )
+                elif warm_start is not None and hasattr(
                     self.optimizer, "optimize_with_warm_start"
                 ):
                     optimization_result = self.optimizer.optimize_with_warm_start(
@@ -120,7 +125,21 @@ class PorkchopGridService:
                 "optimization_status",
                 optimization_result.get("status", "unknown"),
             )
-            if optimization_result.get("status") == "infeasible":
+            solver_diagnostics = optimization_result.get("solver")
+            termination_status = (
+                solver_diagnostics.get("termination_status")
+                if isinstance(solver_diagnostics, dict)
+                else None
+            )
+            solver_detected_infeasibility = (
+                termination_status == "Infeasible_Problem_Detected"
+            )
+            if (
+                optimization_result.get("status") == "infeasible"
+                or solver_detected_infeasibility
+            ):
+                if solver_detected_infeasibility:
+                    optimization_status = "infeasible"
                 points.append(
                     {
                         **point,
@@ -128,8 +147,12 @@ class PorkchopGridService:
                         "optimization_status": optimization_status,
                         "verification_status": "not_eligible",
                         "feasible": False,
-                        "reason": "The optimizer did not find a feasible trajectory.",
-                        "solver_diagnostics": optimization_result.get("solver"),
+                        "reason": (
+                            "IPOPT detected an infeasible optimization problem."
+                            if solver_detected_infeasibility
+                            else "The optimizer did not find a feasible trajectory."
+                        ),
+                        "solver_diagnostics": solver_diagnostics,
                     }
                 )
                 continue

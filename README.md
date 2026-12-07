@@ -106,7 +106,9 @@ control guesses.
 
 IPOPT uses gradient-based NLP scaling with a maximum scaled gradient of 10.
 Solver diagnostics include final-iteration primal and dual infeasibility,
-step lengths, barrier parameter, and a summary of every initial-guess attempt.
+the last 50 IPOPT iterations, step lengths, barrier parameter, and a summary of
+every initial-guess attempt. Grid solves use a coarse-to-fine mesh continuation
+before the requested mesh, retaining successful coarse solutions as warm starts.
 
 Requests and outputs use UTC ISO timestamps (converted to SPICE ET seconds),
 position in km, velocity in km/s, orbit altitudes in km and angles in degrees,
