@@ -72,14 +72,23 @@ A grid point can take longer than the hosting proxy or browser will hold
 an HTTP request open (about five minutes), so the porkchop grid runs as
 an in-memory job: `POST /optimization/grid/jobs` starts it and returns a
 job id at once, and the frontend polls `GET /optimization/grid/jobs/{id}`
-for progress and results. The job runs in a separate spawned worker
+for progress and results. Each grid point runs in its own spawned worker
 process, not a server thread, so native solver and propagator code
 (IPOPT, TudatPy) cannot starve the web server and delay its answers to
-polls. A slow or dropped poll is retried; the analysis is reported as
-failed only after polls keep failing for two minutes, or if the worker
-process dies. A job does not survive a backend restart. If measured
-optimization workloads exceed the hosting platform's limits, a
-separately hosted computational service may be introduced later.
+polls. The process exits after its point, so all of its memory is returned
+before the next point starts. If a point's process dies (for example,
+killed for exceeding the memory limit), that point is reported as failed
+with optimization status `worker_crashed` and the job continues.
+
+A slow or dropped poll is retried; the analysis is reported as failed only
+after the backend has been unreachable for two minutes. A job lives in
+backend memory and does not survive a backend restart, but the frontend
+keeps every completed point: when a poll returns 404 after a restart, it
+starts a new job at the point that was running. A point that is running
+during two restarts is marked failed (optimization status
+`backend_restarted`) and skipped. If measured optimization workloads
+exceed the hosting platform's limits, a separately hosted computational
+service may be introduced later.
 
 A minimal deployment experiment shall be performed early to test
 installation and execution of CasADi, IPOPT, TudatPy, and required SPICE

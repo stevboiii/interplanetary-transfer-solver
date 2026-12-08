@@ -30,6 +30,19 @@ const totalGridPoints = gridSize * gridSize;
 // end the analysis only if polls keep failing for two minutes.
 const GRID_POLL_TIMEOUT_MS = 30_000;
 const GRID_POLL_GIVE_UP_MS = 120_000;
+// A grid point that is running when the backend restarts this many times is
+// marked failed and skipped.
+const GRID_MAX_RESTARTS_PER_POINT = 2;
+
+// Network errors, timeouts and 5xx answers (thrown as TypeError) are
+// transient: the backend may be busy or restarting.
+function isTransientRequestError(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    (error instanceof DOMException &&
+      (error.name === "TimeoutError" || error.name === "AbortError"))
+  );
+}
 
 function Field({
   label,
@@ -464,20 +477,52 @@ export function SimulatorWorkspace() {
     const backendUrl = getBackendBaseUrl();
 
     try {
-      const startResponse = await fetch(`${backendUrl}/optimization/grid/jobs`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-        cache: "no-store",
-      });
-      if (!startResponse.ok) {
-        throw new Error(await responseError(startResponse));
-      }
-      const started = await startResponse.json();
-      if (!isRecord(started) || typeof started.job_id !== "string") {
-        throw new Error("The backend returned an invalid grid job.");
-      }
-      const jobId = started.job_id;
+      // Start a backend job at `offset`. While the backend restarts, the
+      // proxy answers 502/503, so keep retrying for a while.
+      const startJob = async (offset: number): Promise<string> => {
+        let failingSince: number | null = null;
+        while (true) {
+          try {
+            const startResponse = await fetch(
+              `${backendUrl}/optimization/grid/jobs`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...requestBody, batch_offset: offset }),
+                cache: "no-store",
+                signal: AbortSignal.timeout(GRID_POLL_TIMEOUT_MS),
+              },
+            );
+            if (startResponse.status >= 500) {
+              throw new TypeError(await responseError(startResponse));
+            }
+            if (!startResponse.ok) {
+              throw new Error(await responseError(startResponse));
+            }
+            const started = await startResponse.json();
+            if (!isRecord(started) || typeof started.job_id !== "string") {
+              throw new Error("The backend returned an invalid grid job.");
+            }
+            return started.job_id;
+          } catch (startError) {
+            if (!isTransientRequestError(startError)) throw startError;
+            failingSince ??= Date.now();
+            if (Date.now() - failingSince > GRID_POLL_GIVE_UP_MS) {
+              throw new TypeError("Could not start the grid job.");
+            }
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+          }
+        }
+      };
+
+      // A backend restart loses its in-memory job (the status poll then
+      // returns 404). Completed points are kept here, so resume with a new
+      // job at the point that was running. A point that is running during
+      // GRID_MAX_RESTARTS_PER_POINT restarts is marked failed and skipped, so
+      // one point that takes the backend down cannot loop forever.
+      const restartsAtPoint = new Map<number, number>();
+      let jobId = await startJob(0);
+      let runningOffset: number | null = null;
       let stopSent = false;
       let pollFailingSince: number | null = null;
       while (true) {
@@ -486,10 +531,11 @@ export function SimulatorWorkspace() {
             `${backendUrl}/optimization/grid/jobs/${jobId}/stop`,
             { method: "POST", cache: "no-store" },
           );
-          if (!stopResponse.ok) {
+          if (stopResponse.ok) {
+            stopSent = true;
+          } else if (stopResponse.status !== 404) {
             throw new Error(await responseError(stopResponse));
           }
-          stopSent = true;
         }
         // The job keeps running on the backend between polls, so one slow or
         // dropped status request is not a failure: time it out and try again,
@@ -504,25 +550,53 @@ export function SimulatorWorkspace() {
             },
           );
           if (statusResponse.status === 404) {
-            throw new Error(
-              "The backend no longer knows this grid analysis; it may have restarted. Retry the analysis.",
+            if (stopRequested.current) break;
+            const resumeAt =
+              runningOffset ??
+              pendingCells.find(
+                (cell) => cell.status === "pending" || cell.status === "running",
+              )?.flatIndex ??
+              totalGridPoints;
+            let nextOffset = resumeAt;
+            if (resumeAt < totalGridPoints) {
+              const restarts = (restartsAtPoint.get(resumeAt) ?? 0) + 1;
+              restartsAtPoint.set(resumeAt, restarts);
+              if (restarts >= GRID_MAX_RESTARTS_PER_POINT) {
+                pendingCells = pendingCells.map((cell) =>
+                  cell.flatIndex === resumeAt
+                    ? {
+                        ...cell,
+                        status: "failed",
+                        optimizationStatus: "backend_restarted",
+                        verificationStatus: "not_performed",
+                        feasible: false,
+                        reason: `The backend restarted ${restarts} times while computing this grid point, most likely because it ran out of memory. The point was skipped.`,
+                      }
+                    : cell,
+                );
+                setCells(pendingCells);
+                nextOffset = resumeAt + 1;
+              }
+            }
+            if (nextOffset >= totalGridPoints) break;
+            setNotice(
+              "The backend restarted during the analysis; resuming from the first unfinished point. Completed results are kept.",
             );
+            jobId = await startJob(nextOffset);
+            runningOffset = null;
+            pollFailingSince = null;
+            continue;
           }
-          if (!statusResponse.ok && statusResponse.status < 500) {
-            throw new Error(await responseError(statusResponse));
+          if (statusResponse.status >= 500) {
+            throw new TypeError(await responseError(statusResponse));
           }
           if (!statusResponse.ok) {
-            throw new TypeError(await responseError(statusResponse));
+            throw new Error(await responseError(statusResponse));
           }
           job = await statusResponse.json();
           pollFailingSince = null;
         } catch (pollError) {
-          const transient =
-            pollError instanceof TypeError ||
-            (pollError instanceof DOMException &&
-              (pollError.name === "TimeoutError" ||
-                pollError.name === "AbortError"));
-          if (!transient) throw pollError;
+          if (!isTransientRequestError(pollError)) throw pollError;
           pollFailingSince ??= Date.now();
           if (Date.now() - pollFailingSince > GRID_POLL_GIVE_UP_MS) {
             throw new TypeError("Grid job status unavailable.");
@@ -547,15 +621,21 @@ export function SimulatorWorkspace() {
           );
           return point ? mapGridPoint(point) : cell;
         });
-        if (typeof job.current_offset === "number") {
+        runningOffset =
+          typeof job.current_offset === "number" ? job.current_offset : null;
+        if (runningOffset !== null) {
           pendingCells = pendingCells.map((cell) =>
-            cell.flatIndex === job.current_offset
+            cell.flatIndex === runningOffset
               ? { ...cell, status: "running" as const }
               : cell,
           );
         }
         setCells(pendingCells);
-        setCompletedPoints(batch.next_offset);
+        setCompletedPoints(
+          pendingCells.filter(
+            (cell) => cell.status !== "pending" && cell.status !== "running",
+          ).length,
+        );
         if (job.status === "failed") {
           throw new Error(
             typeof job.error === "string"

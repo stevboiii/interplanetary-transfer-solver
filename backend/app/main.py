@@ -14,10 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from app.grid_worker import run_grid_worker
+from app.grid_worker import run_grid_point
 from app.ephemeris import EphemerisService, FRAME, ORIGIN, ORIGIN_ID
 from app.optimization import TransferOptimizer
-from app.optimization_grid import PorkchopGridService
+from app.optimization_grid import GRID_POINT_COUNT, GRID_SIZE, PorkchopGridService
 from app.orbits import OrbitElements, OrbitService
 from app.propagation import CartesianState, CoastPropagator
 from app.propulsion import (
@@ -51,72 +51,103 @@ trajectory_verifier = TrajectoryVerifier(ephemeris, transfer_optimizer)
 porkchop_grid = PorkchopGridService(transfer_optimizer, trajectory_verifier)
 # "spawn" gives the worker a fresh interpreter (no forked locks or threads).
 grid_process_context = multiprocessing.get_context("spawn")
-grid_worker_target = run_grid_worker
+grid_worker_target = run_grid_point
 grid_jobs: dict[str, dict[str, Any]] = {}
 grid_jobs_lock = threading.Lock()
 
 
-def watch_grid_job(job_id: str, process: Any, events: Any) -> None:
-    """Copy a worker process's progress messages into the job record."""
-    finished = False
-    while not finished:
-        try:
-            message = events.get(timeout=1.0)
-        except queue.Empty:
-            if process.is_alive():
-                continue
-            try:  # the process may have exited just after its last message
-                message = events.get(timeout=1.0)
-            except queue.Empty:
-                with grid_jobs_lock:
-                    job = grid_jobs[job_id]
-                    job["error"] = (
-                        "The grid worker process exited unexpectedly "
-                        f"(exit code {process.exitcode}); it may have run out of memory."
-                    )
-                    job["status"] = "failed"
-                    job["current_offset"] = None
-                break
-        kind = message[0]
-        with grid_jobs_lock:
-            job = grid_jobs[job_id]
-            if kind == "offset":
-                job["current_offset"] = message[1]
-            elif kind == "batch":
-                job["points"].extend(message[1])
-                job["next_offset"] = message[2]
-                job["current_offset"] = None
-            else:
-                job["status"] = kind
-                job["current_offset"] = None
-                if kind == "failed":
-                    job["error"] = message[1]
-                finished = True
-    process.join(timeout=30.0)
-    if process.is_alive():
-        process.terminate()
-        process.join()
+def crashed_point(request: PorkchopGridBatchRequest, offset: int, exit_code: Any) -> dict[str, Any]:
+    """Grid-point record for a point whose worker process died."""
+    departure_index, arrival_index = divmod(offset, GRID_SIZE)
+    return {
+        "flat_index": offset,
+        "departure_index": departure_index,
+        "arrival_index": arrival_index,
+        "departure_utc": PorkchopGridService._sample_window(
+            request.departure_window_start, request.departure_window_end
+        )[departure_index],
+        "arrival_utc": PorkchopGridService._sample_window(
+            request.arrival_window_start, request.arrival_window_end
+        )[arrival_index],
+        "status": "failed",
+        "optimization_status": "worker_crashed",
+        "verification_status": "not_performed",
+        "feasible": False,
+        "reason": (
+            "The worker process computing this grid point exited unexpectedly "
+            f"(exit code {exit_code}); it most likely ran out of memory."
+        ),
+    }
 
 
-def start_grid_process(job_id: str, request: PorkchopGridBatchRequest) -> None:
-    """Run the grid job in a spawned process so it cannot starve the web server."""
+def run_point_process(
+    request: PorkchopGridBatchRequest, offset: int, warm_start: dict[str, Any] | None,
+    job: dict[str, Any],
+) -> tuple[Any, ...] | None:
+    """Solve one grid point in a fresh worker process. Returns the worker's
+    message, or None if the process died without sending one."""
     events = grid_process_context.Queue()
-    stop_event = grid_process_context.Event()
     process = grid_process_context.Process(
         target=grid_worker_target,
-        args=(request.model_dump(mode="json"), events, stop_event),
-        name=f"grid-job-{job_id}",
+        args=(request.model_dump(mode="json"), offset, warm_start, events),
+        name=f"grid-point-{offset}",
         daemon=True,
     )
     process.start()
-    grid_jobs[job_id]["stop_event"] = stop_event
-    grid_jobs[job_id]["process"] = process
-    threading.Thread(
-        target=watch_grid_job,
-        args=(job_id, process, events),
-        name=f"grid-watch-{job_id}",
-        daemon=True,
-    ).start()
+    with grid_jobs_lock:
+        job["process"] = process
+    try:
+        while True:
+            try:
+                return events.get(timeout=1.0)
+            except queue.Empty:
+                if process.is_alive():
+                    continue
+                try:  # the process may have exited just after its message
+                    return events.get(timeout=1.0)
+                except queue.Empty:
+                    return None
+    finally:
+        process.join(timeout=30.0)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        with grid_jobs_lock:
+            job["process"] = None
+            job["last_exit_code"] = process.exitcode
+
+
+def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
+    """Run the grid points in order, one worker process per point."""
+    with grid_jobs_lock:
+        job = grid_jobs[job_id]
+    warm_start: dict[str, Any] | None = None
+    for offset in range(request.batch_offset, GRID_POINT_COUNT):
+        with grid_jobs_lock:
+            if job["stop_requested"]:
+                job["status"] = "stopped"
+                return
+            job["current_offset"] = offset
+        try:
+            message = run_point_process(request, offset, warm_start, job)
+        except Exception as exc:
+            message = ("failed", f"Could not start the grid worker: {exc}")
+        with grid_jobs_lock:
+            job["current_offset"] = None
+            if message is None:
+                job["points"].append(crashed_point(request, offset, job["last_exit_code"]))
+                job["next_offset"] = offset + 1
+                warm_start = None
+                continue
+            if message[0] == "failed":
+                job["error"] = message[1]
+                job["status"] = "failed"
+                return
+            _, points, next_offset, warm_start = message
+            job["points"].extend(points)
+            job["next_offset"] = next_offset
+    with grid_jobs_lock:
+        job["status"] = "complete"
 
 
 def grid_job_snapshot(job_id: str) -> dict[str, Any] | None:
@@ -141,6 +172,7 @@ def get_app() -> FastAPI:
         yield
         with grid_jobs_lock:
             for job in grid_jobs.values():
+                job["stop_requested"] = True
                 process = job.get("process")
                 if process is not None and process.is_alive():
                     process.terminate()
@@ -416,15 +448,16 @@ def get_app() -> FastAPI:
                 "next_offset": request.batch_offset,
                 "points": [],
                 "error": None,
+                "stop_requested": False,
+                "process": None,
+                "last_exit_code": None,
             }
-            try:
-                start_grid_process(job_id, request)
-            except Exception as exc:
-                del grid_jobs[job_id]
-                return JSONResponse(
-                    status_code=503,
-                    content={"detail": f"Could not start the grid worker: {exc}"},
-                )
+        threading.Thread(
+            target=run_grid_job,
+            args=(job_id, request),
+            name=f"grid-job-{job_id}",
+            daemon=True,
+        ).start()
         return {"job_id": job_id}
 
     @app.get("/optimization/grid/jobs/{job_id}")
@@ -440,8 +473,7 @@ def get_app() -> FastAPI:
             job = grid_jobs.get(job_id)
             if job is None:
                 return JSONResponse(status_code=404, content={"detail": "Grid job not found."})
-            if job["status"] == "running":
-                job["stop_event"].set()
+            job["stop_requested"] = True
         return {"status": "stopping"}
 
     @app.post("/verification/trajectory")
