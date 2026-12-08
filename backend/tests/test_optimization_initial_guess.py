@@ -253,3 +253,37 @@ def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> No
 
 def test_optimizer_request_defaults_to_5000_iterations() -> None:
     assert build_request().max_iterations == 5000
+
+
+def test_feasible_thrust_stop_reads_ipopt_constraint_values() -> None:
+    import casadi as ca
+    from app.multiphase import FeasibleThrustStop, optimality_of
+
+    opti = ca.Opti()
+    x = opti.variable(2)
+    multiplier = opti.variable()
+    # Bound-like rows (x >= 0) stay in g because the solve disables
+    # simple-bound detection, as the minimum-thrust stage does.
+    opti.subject_to(ca.vertcat(x[0] + x[1] - 1) == 0)
+    opti.subject_to(ca.vertcat(x, multiplier - 0.5) >= 0)
+    opti.minimize(multiplier + ca.sumsqr(x))
+    stop = FeasibleThrustStop(opti.x, opti.g, opti.lbg, opti.ubg, multiplier)
+    opti.solver("ipopt", {
+        "iteration_callback": stop,
+        "detect_simple_bounds": False,
+        "print_time": False,
+        "ipopt.print_level": 0,
+    })
+    opti.set_initial(x, [0.5, 0.5])
+    opti.set_initial(multiplier, 3.0)
+    try:
+        opti.solve()
+    except RuntimeError:
+        pass  # User_Requested_Stop raises in Opti
+    assert stop.stopped
+    assert opti.stats()["return_status"] == "User_Requested_Stop"
+    assert opti.debug.value(multiplier) <= 1.0 + 1e-6
+
+    assert optimality_of("Solve_Succeeded") == "optimal"
+    assert optimality_of("Solved_To_Acceptable_Level") == "acceptable"
+    assert optimality_of("Maximum_Iterations_Exceeded") == "not_proven"

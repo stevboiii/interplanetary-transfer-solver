@@ -44,6 +44,23 @@ from app.screening import heliocentric_edelbaum_delta_v
 
 COLLOCATION_DEGREE = 3
 FEASIBILITY_TOLERANCE = 1e-7
+# IPOPT "acceptable" termination (see the solver options in ``solve``).
+ACCEPTABLE_TOLERANCE = 1e-4
+ACCEPTABLE_ITERATIONS = 15
+ACCEPTABLE_COMPLEMENTARITY = 1e-5
+ACCEPTABLE_OBJECTIVE_CHANGE = 1e-7
+CONVERGED_STATUSES = ("Solve_Succeeded", "Solved_To_Acceptable_Level")
+
+
+def optimality_of(termination_status: str) -> str:
+    """How far a stage-2 result's optimality is established."""
+    if termination_status == "Solve_Succeeded":
+        return "optimal"
+    if termination_status == "Solved_To_Acceptable_Level":
+        return "acceptable"
+    return "not_proven"
+
+
 NBODY_LENGTH_UNIT_KM = 1e6
 NBODY_VELOCITY_UNIT_KM_S = 1.0
 NBODY_TIME_UNIT_S = 1e6
@@ -999,17 +1016,32 @@ class MultiPhaseTranscription:
             "ipopt.nlp_scaling_max_gradient": 10.0,
             "ipopt.tol": 1e-9,
             "ipopt.constr_viol_tol": FEASIBILITY_TOLERANCE,
-            "ipopt.acceptable_tol": 1e-7,
+            # Coast arcs make the throttle cone and the spiral steering
+            # degenerate (zero gradients where the engine is off), so IPOPT
+            # can stall with a feasible iterate and a dual residual just above
+            # the barrier tolerance. Accept such a point once it meets the
+            # physical feasibility requirement and the objective has stopped
+            # changing.
+            "ipopt.acceptable_tol": ACCEPTABLE_TOLERANCE,
+            "ipopt.acceptable_iter": ACCEPTABLE_ITERATIONS,
+            "ipopt.acceptable_constr_viol_tol": FEASIBILITY_TOLERANCE,
+            "ipopt.acceptable_compl_inf_tol": ACCEPTABLE_COMPLEMENTARITY,
+            "ipopt.acceptable_obj_change_tol": ACCEPTABLE_OBJECTIVE_CHANGE,
         }
         stop_callback = None
         if minimum_thrust_stage:
             # Stage 1 only has to find a feasible transfer at k <= 1; stop at
             # the first such iterate instead of converging the minimum of k.
             stop_callback = FeasibleThrustStop(
-                opti.x, opti.g, ca.vertcat(*equalities), ca.vertcat(*inequalities),
-                multiplier,
+                opti.x, opti.g, opti.lbg, opti.ubg, multiplier
             )
             solver_options["iteration_callback"] = stop_callback
+            # CasADi's simple-bound detection moves single-variable rows of g
+            # into variable bounds, and the iteration callback then receives
+            # arrays that do not match its declared (full) sizes: an
+            # out-of-bounds read that crashed the process (access violation)
+            # depending on memory layout. Keep every row in g for this stage.
+            solver_options["detect_simple_bounds"] = False
         opti.solver("ipopt", solver_options)
         variables = {
             "escape": escape,
@@ -1048,7 +1080,8 @@ class MultiPhaseTranscription:
             "timing_seconds": {"nlp_build": build_seconds, "ipopt": solve_seconds},
             "initial_guess_method": initial_guess_diagnostics["method"],
             "initial_guess_fallback_reason": None,
-            "solver_converged": bool(stats.get("success", False)),
+            "solver_converged": bool(stats.get("success", False))
+            or str(stats.get("return_status")) in CONVERGED_STATUSES,
             "termination_status": str(stats.get("return_status", "unknown")),
             "iterations": int(stats.get("iter_count", 0)),
             "final_iteration": self.optimizer._final_iteration_diagnostics(stats),
@@ -1087,8 +1120,6 @@ class MultiPhaseTranscription:
             attempt["feasible"] = violation <= FEASIBILITY_TOLERANCE
             if solution is None and not attempt["feasible"]:
                 return {"attempt": attempt, "candidate": None, "values": None}
-        if solution is None and not minimum_thrust_stage:
-            return {"attempt": attempt, "candidate": None, "values": None}
         if minimum_thrust_stage:
             scaled_ids = {id(item) for item in thrust_controls}
             return {
@@ -1100,16 +1131,27 @@ class MultiPhaseTranscription:
                 ],
             }
 
-        equality_values = np.concatenate(batch_values(value_of, equalities))
-        inequality_values = np.concatenate(batch_values(value_of, inequalities))
-        maximum_violation = max(
-            float(np.max(np.abs(equality_values))),
-            max(0.0, -float(np.min(inequality_values))),
-        )
-        candidate = self._candidate(setup, variables, value_of)
+        # An unconverged final iterate (for example Maximum_Iterations_Exceeded
+        # after a stall) is still kept when it satisfies every constraint: it
+        # is a valid transfer whose optimality is not proven.
+        try:
+            equality_values = np.concatenate(batch_values(value_of, equalities))
+            inequality_values = np.concatenate(batch_values(value_of, inequalities))
+            maximum_violation = max(
+                float(np.max(np.abs(equality_values))),
+                max(0.0, -float(np.min(inequality_values))),
+            )
+            if not np.isfinite(maximum_violation):
+                raise ValueError("non-finite constraint values")
+            candidate = self._candidate(setup, variables, value_of)
+        except (RuntimeError, ValueError):
+            if solution is None:
+                return {"attempt": attempt, "candidate": None, "values": None}
+            raise
+        attempt["optimality"] = optimality_of(attempt["termination_status"])
+        candidate["optimality"] = attempt["optimality"]
         feasible = (
-            attempt["solver_converged"]
-            and maximum_violation <= FEASIBILITY_TOLERANCE
+            maximum_violation <= FEASIBILITY_TOLERANCE
             and candidate["minimum_mass_kg"] >= request.dry_mass_kg - 1e-6
             and candidate["minimum_distance_margin_km"] >= -1e-3
         )
@@ -1626,24 +1668,26 @@ class MultiPhaseTranscription:
 
 class FeasibleThrustStop(ca.Callback):
     """IPOPT iteration callback: stop once every constraint holds to
-    ``FEASIBILITY_TOLERANCE`` and the thrust multiplier is at most 1."""
+    ``FEASIBILITY_TOLERANCE`` and the thrust multiplier is at most 1.
 
-    def __init__(
-        self, x: Any, g: Any, equalities: Any, inequalities: Any, multiplier: Any
-    ) -> None:
+    It reads the constraint values ``g`` that IPOPT passes in and compares
+    them with the (constant) bounds, and reads k straight from ``x`` by index.
+    Reading g avoids re-evaluating the whole constraint graph each iteration.
+    The solver must run without ``detect_simple_bounds`` so that the arrays
+    IPOPT passes match the sizes declared here (see ``solve``)."""
+
+    def __init__(self, x: Any, g: Any, lower: Any, upper: Any, multiplier: Any) -> None:
         ca.Callback.__init__(self)
         self._sizes = (x.numel(), g.numel())
-        self._check = ca.Function(
-            "feasible_thrust_check",
-            [x],
-            [
-                ca.fmax(
-                    ca.mmax(ca.fabs(equalities)),
-                    ca.fmax(0, -ca.mmin(inequalities)),
-                ),
-                multiplier,
-            ],
-        )
+        self._lower = np.asarray(ca.evalf(lower), dtype=float).reshape(-1)
+        self._upper = np.asarray(ca.evalf(upper), dtype=float).reshape(-1)
+        columns = ca.jacobian(multiplier, x).sparsity().get_col()
+        if len(columns) != 1:
+            raise ValueError("The thrust multiplier must be a single decision variable.")
+        self._multiplier_index = int(columns[0])
+        names = ca.nlpsol_out()
+        self._x_index = names.index("x")
+        self._g_index = names.index("g")
         self.stopped = False
         self.construct("feasible_thrust_stop", {})
 
@@ -1670,10 +1714,13 @@ class FeasibleThrustStop(ca.Callback):
         return ca.Sparsity(0, 0)
 
     def eval(self, arguments: list[Any]) -> list[Any]:
-        violation, multiplier = self._check(arguments[0])
+        x = np.asarray(arguments[self._x_index], dtype=float).reshape(-1)
+        g = np.asarray(arguments[self._g_index], dtype=float).reshape(-1)
+        violation = float(np.max(np.maximum(self._lower - g, g - self._upper), initial=0.0))
+        multiplier = float(x[self._multiplier_index])
         self.stopped = (
-            float(violation) <= FEASIBILITY_TOLERANCE
-            and float(multiplier) <= THRUST_MULTIPLIER_FEASIBLE
+            violation <= FEASIBILITY_TOLERANCE
+            and multiplier <= THRUST_MULTIPLIER_FEASIBLE
         )
         return [1 if self.stopped else 0]
 
@@ -1748,13 +1795,21 @@ def solve_multiphase(
     best = max(candidates, key=lambda item: item["final_mass_kg"]) if candidates else None
     if best is not None:
         status = "optimized"
-        optimization_status = "converged"
+        optimization_status = (
+            "converged" if best["optimality"] != "not_proven" else "feasible_unconverged"
+        )
     else:
         status = (
             "infeasible" if any(item["solver_converged"] for item in attempts) else "failed"
         )
         optimization_status = status
     reason = None if best is not None else (" ".join(dict.fromkeys(reasons)) or None)
+    if best is not None and best["optimality"] == "not_proven":
+        reason = (
+            f"IPOPT stopped ({best['attempt']['termination_status']}) before proving "
+            "optimality; the returned transfer satisfies every constraint, but a "
+            "higher final mass may exist."
+        )
     solver_attempt = best["attempt"] if best is not None else attempts[-1]
     phase_summary = {
         "escape": (
@@ -1802,6 +1857,7 @@ def solve_multiphase(
             "name": "IPOPT",
             "termination_status": solver_attempt["termination_status"],
             "converged": solver_attempt["solver_converged"],
+            "optimality": solver_attempt.get("optimality"),
             "iterations": solver_attempt["iterations"],
             "final_iteration": solver_attempt["final_iteration"],
             "iteration_trace": solver_attempt["iteration_trace"],

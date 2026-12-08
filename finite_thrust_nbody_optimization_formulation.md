@@ -192,7 +192,8 @@ IPOPT uses gradient-based NLP scaling with
 `ipopt.nlp_scaling_max_gradient=10`. The implemented settings are
 `tol=1e-9`, `constr_viol_tol=1e-7`, `acceptable_tol=1e-7`, and request-controlled
 `max_iter` (default 5000, schema range 100–5000). These are numerical solve
-settings; they do not alter the physical objective or constraints.
+settings; they do not alter the physical objective or constraints. The
+multi-phase transcription relaxes the acceptable-level settings (Section 9.7).
 
 For each attempt, solver diagnostics retain the final iteration and the last
 50 available IPOPT iterations: objective, primal infeasibility, dual
@@ -285,7 +286,12 @@ all of these checks pass:
 An IPOPT `Infeasible_Problem_Detected` termination is not proof that the
 physical transfer is impossible. In grid results this termination is labeled
 `infeasible`; other unsuccessful solver terminations remain failed optimization
-results.
+results. IPOPT reaches this status from its restoration phase, which minimizes
+constraint violation with added slack variables. The `inf_pr` and `inf_du` of
+the last reported iterations then describe that restoration problem, so small
+values (for example \(10^{-8}\)) mean restoration converged to a local minimum
+of the violation. They do not mean the original constraints hold; the defect
+diagnostics of the final iterate show which rows remain violated.
 
 Independent verification validates the piecewise control history and
 propagates with TudatPy using the configured point-mass gravity and ephemerides.
@@ -626,8 +632,10 @@ therefore solves two NLPs:
    first iterate that satisfies every constraint to \(10^{-7}\) with
    \(k\leq1+10^{-6}\). The termination status is then
    `User_Requested_Stop`, and the attempt's `stopped_at_feasible_thrust` is
-   true. In the Earth–Mars test, IPOPT otherwise kept iterating with
-   \(kpprox0.92\) and primal violation \(3	imes10^{-8}\) because the dual
+   true. The callback compares the constraint values \(g\) that IPOPT
+   passes it with their constant bounds and reads \(k\) from \(x\); it does
+   not re-evaluate the NLP. In the Earth–Mars test, IPOPT otherwise kept iterating with
+   \(k\approx0.92\) and primal violation \(3\times10^{-8}\) because the dual
    residual stayed near \(10^2\).
    If IPOPT stops without converging but the last iterate satisfies every
    constraint to \(10^{-7}\), that iterate is kept. With \(k\leq1\) it
@@ -639,16 +647,31 @@ therefore solves two NLPs:
    delivered thrust \(k^*\bar T\mathbf u\) is unchanged, so the warm start
    reproduces the stage-1 trajectory exactly and is feasible.
 
-Both stages use the IPOPT settings of Section 5, with CasADi's
+Both stages use the IPOPT settings of Section 5. Stage 2 enables CasADi's
 `detect_simple_bounds`, so single-variable rows reach IPOPT as variable bounds
-that every iterate satisfies. Stage-1 diagnostics are
+that every iterate satisfies. Stage 1 disables it: with simple-bound detection
+the iteration callback received arrays whose sizes did not match its declared
+\(x\) and \(g\) sizes, an out-of-bounds read that crashed the process
+(access violation) depending on memory layout. Stage-1 diagnostics are
 reported under the attempt's `continuation`.
+
+**Acceptable-level termination.** At a maximum-mass optimum the engine coasts
+on some elements. There the throttle cone \(\sigma^2-|\mathbf u|^2\ge0\) has a
+zero gradient (\(\sigma=\mathbf u=0\)) and the spiral steering weights do not
+affect the dynamics, so the KKT system is degenerate. IPOPT then stalls with
+full steps, a primal violation near \(10^{-10}\) and a dual residual pinned
+just above \(10\,\mu\), so \(\mu\) never decreases (observed: dual residual
+\(1.96\times10^{-5}\) at \(\log_{10}\mu=-5.73\) for thousands of iterations).
+Both stages therefore end at an acceptable point after 15 consecutive
+iterations with overall scaled NLP error at most \(10^{-4}\), constraint
+violation at most \(10^{-7}\) (the feasibility requirement itself),
+complementarity at most \(10^{-5}\), and relative objective change at most
+\(10^{-7}\) per iteration. The status is then `Solved_To_Acceptable_Level`.
 
 ### 9.8 Acceptance, outputs and verification
 
 **Acceptance.** A stage-2 result is accepted when all of these hold:
 
-- IPOPT reports success.
 - The maximum scaled equality residual and inequality violation are at most
   \(10^{-7}\) in each phase's local units (Sections 9.2 and 9.4).
 - Sampled mass is not below dry mass.
@@ -657,6 +680,15 @@ reported under the attempt's `continuation`.
 
 Terminal residuals are reported in physical units but are not separate
 thresholds, because the terminal rows are already scaled in local units.
+
+IPOPT convergence is not itself an acceptance condition: the checks above are
+applied to the final iterate whatever the termination status, so a feasible
+transfer is not discarded because IPOPT stopped at its iteration limit. Its
+optimality is reported as `solver.optimality`: `optimal`
+(`Solve_Succeeded`), `acceptable` (`Solved_To_Acceptable_Level`) or
+`not_proven` (any other status). A `not_proven` result has
+`optimization_status` `feasible_unconverged` and a `reason` saying that a
+higher final mass may exist.
 
 **Outputs.**
 

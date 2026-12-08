@@ -272,7 +272,10 @@ duplicated here.
 For each result, record:
 
 -   Solver termination status.
--   Whether the NLP converged.
+-   Whether the NLP converged, and how far optimality is established:
+    `optimal` (IPOPT converged), `acceptable` (IPOPT stopped at its
+    acceptable-level criteria) or `not_proven` (IPOPT stopped for another
+    reason, such as the iteration limit).
 -   Whether the solution satisfies feasibility tolerances.
 -   Whether independent verification passed.
 -   Final mass and propellant consumption.
@@ -280,7 +283,12 @@ For each result, record:
     document.
 
 A solver success flag alone shall not mean that a trajectory is
-physically verified.
+physically verified. Conversely, a missing success flag alone shall not
+discard a trajectory: a final iterate that satisfies every feasibility
+tolerance is a valid transfer and is kept, with optimization status
+`feasible_unconverged`, its optimality reported as `not_proven`, and a reason
+stating that a higher final mass may exist. It is verified like any other
+result.
 
 ## 7. Porkchop Plot Generation and Exact-Point Optimization
 
@@ -309,9 +317,12 @@ memory:
     primal/dual infeasibility, objective, barrier parameter, and step sizes.
 
 The plot shall display propellant consumption for feasible, successfully
-verified solutions. Infeasible, failed, or unverified solutions shall be
+verified solutions, including `feasible_unconverged` ones; their IPOPT
+termination status stays visible so that unproven optimality is not mistaken
+for an optimum. Infeasible, failed, or unverified solutions shall be
 visually distinguished and shall not be assigned a misleading propellant
-value.
+value. An `infeasible` label from IPOPT's `Infeasible_Problem_Detected` is
+local to the initial guess, not a proof that no transfer exists.
 
 Before optimizing, each point is screened with a low-thrust delta-v and
 burn-time estimate (formulation document, Section 5a). A point that is clearly
