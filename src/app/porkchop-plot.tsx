@@ -46,9 +46,17 @@ function propellantColor(value: number, min: number, max: number) {
       );
 }
 
+/** Points shaded by propellant: verified ones and converged-but-unverified ones. */
+function hasPropellantShade(cell: PorkchopGridCell) {
+  return (
+    (cell.status === "verified" || cell.status === "unverified") &&
+    cell.propellantConsumedKg !== undefined
+  );
+}
+
 function cellFill(cell: PorkchopGridCell, min: number, max: number) {
   if (cell.status === "infeasible") return "#454a52";
-  if (cell.status !== "verified" || cell.propellantConsumedKg === undefined) {
+  if (!hasPropellantShade(cell) || cell.propellantConsumedKg === undefined) {
     return "transparent";
   }
   return propellantColor(cell.propellantConsumedKg, min, max);
@@ -190,13 +198,13 @@ function IterationTraceDetails({ cell }: { cell: PorkchopGridCell }) {
 function describeCell(cell: PorkchopGridCell) {
   const status = cell.status.toUpperCase();
   const terminationStatus = ipoptTerminationStatus(cell);
-  const result =
-    cell.status === "verified" &&
-    cell.propellantConsumedKg !== undefined
+  const propellant =
+    hasPropellantShade(cell) && cell.propellantConsumedKg !== undefined
       ? ` · ${cell.propellantConsumedKg.toFixed(2)} kg propellant`
-      : cell.reason
-        ? ` · ${cell.reason}`
-        : "";
+      : "";
+  const reason =
+    cell.status !== "verified" && cell.reason ? ` · ${cell.reason}` : "";
+  const result = `${propellant}${reason}`;
   return `${status} · IPOPT: ${terminationStatus} · Depart ${cell.departureUtc} · Arrive ${cell.arrivalUtc}${result}`;
 }
 
@@ -207,19 +215,23 @@ export function PorkchopPlot({
   cells: PorkchopGridCell[];
   onSelect: (cell: PorkchopGridCell) => void;
 }) {
-  const verifiedValues = cells
-    .filter(
-      (cell) =>
-        cell.status === "verified" &&
-        cell.propellantConsumedKg !== undefined,
-    )
+  const verifiedCount = cells.filter(
+    (cell) => cell.status === "verified",
+  ).length;
+  const unverifiedCells = cells.filter(
+    (cell) => cell.status === "unverified",
+  );
+  // The colour scale spans every shaded point, so an unverified point keeps
+  // its true shade and only its red outline marks it.
+  const shadedValues = cells
+    .filter(hasPropellantShade)
     .map((cell) => cell.propellantConsumedKg)
     .filter((value): value is number => value !== undefined);
-  const minPropellant = verifiedValues.length
-    ? Math.min(...verifiedValues)
+  const minPropellant = shadedValues.length
+    ? Math.min(...shadedValues)
     : 0;
-  const maxPropellant = verifiedValues.length
-    ? Math.max(...verifiedValues)
+  const maxPropellant = shadedValues.length
+    ? Math.max(...shadedValues)
     : 0;
   const firstPoint = cells[0];
   const lastPoint = cells.at(-1);
@@ -239,7 +251,7 @@ export function PorkchopPlot({
         <svg
           viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}
           role="img"
-          aria-label={`${GRID_SIZE} by ${GRID_SIZE} departure and arrival date grid. ${verifiedValues.length} points are verified; ${completedCount} points are complete.`}
+          aria-label={`${GRID_SIZE} by ${GRID_SIZE} departure and arrival date grid. ${verifiedCount} points are verified; ${unverifiedCells.length} converged but failed verification; ${completedCount} points are complete.`}
         >
           <rect
             x={PLOT_X}
@@ -253,7 +265,10 @@ export function PorkchopPlot({
             const y =
               PLOT_Y + (GRID_SIZE - 1 - cell.arrivalIndex) * CELL_SIZE;
             const description = describeCell(cell);
-            const isSelectable = cell.status === "verified";
+            const isSelectable =
+              cell.status === "verified" ||
+              (cell.status === "unverified" &&
+                cell.optimizationResult !== undefined);
             return (
               <rect
                 key={cell.flatIndex}
@@ -279,6 +294,26 @@ export function PorkchopPlot({
               >
                 <title>{description}</title>
               </rect>
+            );
+          })}
+          {unverifiedCells.map((cell) => {
+            // Drawn after every cell and inset, so neighbouring cells cannot
+            // paint over it and the shade inside stays visible.
+            const inset = 1.5;
+            return (
+              <rect
+                key={`unverified-${cell.flatIndex}`}
+                x={PLOT_X + cell.departureIndex * CELL_SIZE + inset}
+                y={
+                  PLOT_Y +
+                  (GRID_SIZE - 1 - cell.arrivalIndex) * CELL_SIZE +
+                  inset
+                }
+                width={CELL_SIZE - 2 * inset}
+                height={CELL_SIZE - 2 * inset}
+                className="porkchop-unverified-outline"
+                aria-hidden="true"
+              />
             );
           })}
           {AXIS_TICKS.map((index) => {
@@ -336,7 +371,7 @@ export function PorkchopPlot({
         {!cells.length && (
           <div className="porkchop-empty-message">
             <strong>No grid computed</strong>
-            <span>Run analysis to populate verified propellant values.</span>
+            <span>Run analysis to populate propellant values.</span>
           </div>
         )}
       </div>
@@ -344,9 +379,9 @@ export function PorkchopPlot({
         className="porkchop-color-scale"
         aria-label="Propellant consumed color scale: red is highest, blue is lowest"
       >
-        <span>{verifiedValues.length ? `${maxPropellant.toFixed(1)} kg` : "—"}</span>
+        <span>{shadedValues.length ? `${maxPropellant.toFixed(1)} kg` : "—"}</span>
         <span className="porkchop-color-gradient" />
-        <span>{verifiedValues.length ? `${minPropellant.toFixed(1)} kg` : "—"}</span>
+        <span>{shadedValues.length ? `${minPropellant.toFixed(1)} kg` : "—"}</span>
       </div>
       {cells.length > 0 && (
         <details className="porkchop-diagnostics">

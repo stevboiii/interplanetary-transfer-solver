@@ -156,7 +156,12 @@ function parseGridBatch(value: unknown): PorkchopBatchResult {
   if (!isRecord(value) || !Array.isArray(value.points)) {
     throw new Error("The backend returned an invalid grid batch.");
   }
-  const allowedStatuses: GridPointStatus[] = ["verified", "infeasible", "failed"];
+  const allowedStatuses: GridPointStatus[] = [
+    "verified",
+    "unverified",
+    "infeasible",
+    "failed",
+  ];
   const points = value.points.map((entry) => {
     if (!isRecord(entry) || !allowedStatuses.includes(entry.status as GridPointStatus)) {
       throw new Error("The grid batch contains an unknown point status.");
@@ -195,11 +200,15 @@ function parseGridBatch(value: unknown): PorkchopBatchResult {
     ) {
       throw new Error("A verified grid point is missing its verified result metrics.");
     }
+    if (status === "unverified" && entry.feasible) {
+      throw new Error("A grid point that failed verification cannot be feasible.");
+    }
     if (
       status !== "verified" &&
+      status !== "unverified" &&
       (propellant !== undefined || finalMass !== undefined)
     ) {
-      throw new Error("An unverified grid point cannot include mass metrics.");
+      throw new Error("A failed or infeasible grid point cannot include mass metrics.");
     }
     return {
       flat_index: readNumber(entry.flat_index, "point index"),
@@ -692,6 +701,9 @@ export function SimulatorWorkspace() {
   }
 
   const verifiedCount = cells.filter((cell) => cell.status === "verified").length;
+  const unverifiedCount = cells.filter(
+    (cell) => cell.status === "unverified",
+  ).length;
   const selectedSolution = selectedPoint?.optimizationResult;
   const flightDays =
     selectedPoint && selectedSolution
@@ -908,7 +920,7 @@ export function SimulatorWorkspace() {
                 <p>
                   {gridRunning
                     ? `Computing ${completedPoints} of ${totalGridPoints} grid points`
-                    : `${verifiedCount} verified solutions · select a verified plot cell to inspect`}
+                    : `${verifiedCount} verified solutions${unverifiedCount ? ` · ${unverifiedCount} converged but not verified (red outline)` : ""} · select a shaded plot cell to inspect`}
                 </p>
               </div>
               <span className="result-status">{statusLabel}</span>
@@ -926,7 +938,7 @@ export function SimulatorWorkspace() {
               <section className="visual-card" aria-labelledby="porkchop-title">
                 <div className="visual-card-heading">
                   <h3 id="porkchop-title">Porkchop plot</h3>
-                  <p>Verified propellant consumption · kg</p>
+                  <p>Propellant consumption · kg · red outline: not verified</p>
                 </div>
                 <PorkchopPlot
                   cells={cells}
@@ -944,7 +956,8 @@ export function SimulatorWorkspace() {
             <div className="visual-footer">
               <span><i className="legend-swatch legend-verified" /> Verified</span>
               <span><i className="legend-swatch legend-infeasible" /> Infeasible</span>
-              <span><i className="legend-swatch legend-failed" /> Failed / unverified</span>
+              <span><i className="legend-swatch legend-unverified" /> Converged, not verified</span>
+              <span><i className="legend-swatch legend-failed" /> Failed</span>
               <span className="muted-label">
                 {selectedPoint
                   ? `${selectedPoint.departureUtc.slice(0, 10)} → ${selectedPoint.arrivalUtc.slice(0, 10)}`
@@ -959,8 +972,8 @@ export function SimulatorWorkspace() {
                 <h2>Selected trajectory</h2>
                 <p>
                   {selectedSolution
-                    ? `${selectedSolution.departure_body} → ${selectedSolution.arrival_body} · stored verified grid solution`
-                    : "Select a verified porkchop cell to inspect its stored solution."}
+                    ? `${selectedSolution.departure_body} → ${selectedSolution.arrival_body} · ${selectedPoint?.status === "verified" ? "stored verified grid solution" : "stored grid solution · failed independent verification"}`
+                    : "Select a shaded porkchop cell to inspect its stored solution."}
                 </p>
               </div>
               <span className="result-status">
@@ -980,7 +993,11 @@ export function SimulatorWorkspace() {
                     ? selectedPoint.propellantConsumedKg.toFixed(2)
                     : "—"}
                 </strong>
-                <small>kg · independently verified only</small>
+                <small>
+                  {selectedPoint?.status === "unverified"
+                    ? "kg · optimizer value, not verified"
+                    : "kg · independently verified"}
+                </small>
               </div>
               <div className="metric">
                 <span>Arrival mass</span>

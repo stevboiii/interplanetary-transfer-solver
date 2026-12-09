@@ -297,7 +297,10 @@ discard a trajectory: a final iterate that satisfies every feasibility
 tolerance is a valid transfer and is kept, with optimization status
 `feasible_unconverged`, its optimality reported as `not_proven`, and a reason
 stating that a higher final mass may exist. It is verified like any other
-result.
+result. The same holds when the maximum-final-mass stage ends without a
+feasible iterate: the feasible minimum-thrust-stage transfer it started from
+(at the available thrust) is returned instead, with optimality `not_proven`
+and a reason saying its final mass was not optimized.
 
 ## 7. Porkchop Plot Generation and Exact-Point Optimization
 
@@ -328,9 +331,12 @@ memory:
 The plot shall display propellant consumption for feasible, successfully
 verified solutions, including `feasible_unconverged` ones; their IPOPT
 termination status stays visible so that unproven optimality is not mistaken
-for an optimum. Infeasible, failed, or unverified solutions shall be
-visually distinguished and shall not be assigned a misleading propellant
-value. IPOPT's `Infeasible_Problem_Detected` is local to the initial guess,
+for an optimum. A converged solution that fails independent verification
+is shown as `unverified`: it keeps its optimizer propellant value and shade on
+the common colour scale, but is outlined in red, labelled "converged, not
+verified" with the failed checks, and counted as not feasible. Infeasible and
+failed points shall be visually distinguished and shall not be assigned a
+misleading propellant value. IPOPT's `Infeasible_Problem_Detected` is local to the initial guess,
 not a proof that no transfer exists, so such a point is shown as `failed`
 with a reason saying a transfer is not ruled out. `infeasible` is reserved
 for screened points and for points whose converged minimum-thrust stage
@@ -393,7 +399,7 @@ date pair.
 ### 7.5 Computation and responsiveness
 
 The frontend shall show progress and distinguish pending, completed,
-infeasible, failed, and verified results. The initial implementation may
+infeasible, failed, unverified, and verified results. The initial implementation may
 process calculations in batches to fit hosting execution limits. If the
 full grid cannot fit within one API invocation, the frontend shall
 request and display smaller batches. No database or persistent job
@@ -543,8 +549,9 @@ promoted into scope:
 -   Do not treat a nearby precomputed porkchop solution as the result
     for a different selected date pair; it is only an initial guess for
     a new exact-date optimization.
--   Do not assign an optimized propellant value to an uncomputed or
-    unverified point.
+-   Do not assign an optimized propellant value to an uncomputed point.
+    A converged point that failed verification may show its optimizer
+    value only when it is marked as not verified (Section 7.2).
 -   Keep optimization convergence, feasibility, and independent
     verification as distinct statuses.
 -   Keep the initial implementation stateless and database-free unless

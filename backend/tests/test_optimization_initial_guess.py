@@ -244,7 +244,7 @@ def test_multiphase_thrust_continuation_orchestration(
             return {
                 "attempt": _fake_attempt(stage, multiplier, converged),
                 "candidate": None,
-                "values": [np.array([1.0, 2.0]), np.array([5.0])],
+                "values": [np.array([0.5, 1.0]), np.array([5.0])],
                 "thrust_scaled_positions": [0],
             }
         return {"attempt": _fake_attempt(stage, None), "candidate": None}
@@ -266,7 +266,7 @@ def test_multiphase_thrust_continuation_orchestration(
             multiphase.MAXIMUM_MASS_STAGE,
         ]
         warm = calls[1][1]
-        np.testing.assert_allclose(warm[0], [0.8, 1.6])
+        np.testing.assert_allclose(warm[0], [0.4, 0.8])
         np.testing.assert_allclose(warm[1], [5.0])
         continuation = result["initial_guess_attempts"][1]["continuation"]
         assert continuation["minimum_thrust_stage"]["thrust_multiplier"] == 0.8

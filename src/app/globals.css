@@ -504,6 +504,13 @@ details[open] .summary-chevron {
   stroke: #30343a;
 }
 
+.porkchop-unverified-outline {
+  fill: none;
+  stroke: #e0312b;
+  stroke-width: 2.5;
+  pointer-events: none;
+}
+
 .porkchop-cell[tabindex="0"] {
   cursor: pointer;
 }
@@ -905,6 +912,11 @@ details[open] .summary-chevron {
 
 .legend-infeasible {
   background: #454a52;
+}
+
+.legend-unverified {
+  background: linear-gradient(90deg, #08306b, #f5f5f5, #7f0000);
+  border: 2px solid #e0312b;
 }
 
 .legend-failed {

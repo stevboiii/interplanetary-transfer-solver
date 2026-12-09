@@ -160,7 +160,7 @@ def test_grid_batch_crosses_row_and_finishes_at_grid_boundary() -> None:
     assert final_batch["complete"] is True
 
 
-def test_unverified_grid_results_do_not_expose_propellant() -> None:
+def test_unverified_grid_results_keep_propellant_but_are_not_feasible() -> None:
     optimizer = FakeOptimizer()
     verifier = FakeVerifier(status="failed")
     service = PorkchopGridService(optimizer, verifier)
@@ -168,11 +168,15 @@ def test_unverified_grid_results_do_not_expose_propellant() -> None:
     batch = service.run_batch(build_grid_request(batch_offset=1, batch_size=1))
     point = batch["points"][0]
 
-    assert point["status"] == "failed"
+    assert point["status"] == "unverified"
+    assert point["feasible"] is False
     assert point["verification_status"] == "failed"
-    assert point["reason"] == "Independent verification failed: trajectory_position"
-    assert "propellant_consumed_kg" not in point
-    assert "optimization_result" not in point
+    assert point["reason"] == (
+        "Converged, but independent verification failed: trajectory_position"
+    )
+    assert point["propellant_consumed_kg"] == 10
+    assert "warm_start_data" not in point["optimization_result"]
+    assert point["verification_result"]["verification_status"] == "failed"
 
 
 def test_failed_grid_point_preserves_ipopt_termination_status() -> None:

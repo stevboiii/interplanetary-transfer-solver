@@ -712,7 +712,18 @@ therefore solves two NLPs:
 2. **Maximum-mass stage.** \(k=1\) and \(\min -\hat m_f\), warm-started from
    stage 1 with the n-body throttles multiplied by \(k^*\). Delivered thrust
    \(k^*\sigma\bar T\mathbf d\) and mass flow are unchanged, so the warm start
-   reproduces the stage-1 trajectory exactly and is feasible.
+   reproduces the stage-1 trajectory exactly and is feasible. (Since
+   \(k\le1+10^{-6}\), \(k^*\sigma\) is clipped to 1; the change is below
+   the feasibility tolerance.)
+
+   **Stage-1 fallback.** If stage 2 ends with a final iterate that fails the
+   acceptance checks of Section 9.8 (observed: a stage 2 that drifted to
+   primal violation \(0.47\) by the iteration limit), the acceptance checks
+   are applied to the stage-2 warm start instead, i.e. the stage-1 transfer at
+   \(k=1\). If it passes, it is returned with optimality `not_proven`,
+   `candidate_source` `minimum_thrust_stage` on the attempt, and a `reason`
+   saying that its final mass was not optimized. It is verified like any
+   other result.
 
 **Steering smoothness.** Both stages add to the objective
 
@@ -779,6 +790,12 @@ optimality is reported as `solver.optimality`: `optimal`
 `not_proven` (any other status). A `not_proven` result has
 `optimization_status` `feasible_unconverged` and a `reason` saying that a
 higher final mass may exist.
+
+**Grid labels after verification.** An accepted result that fails TudatPy
+verification is the grid status `unverified` (feasible false). It keeps its
+optimizer final mass and propellant, its trajectory and the verification
+checks, and its `reason` names the failed checks. The porkchop plot shades it
+on the same colour scale as verified points and outlines it in red.
 
 **Outputs.**
 

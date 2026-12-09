@@ -204,36 +204,50 @@ class PorkchopGridService:
                 )
                 continue
 
+            metrics = optimization_result.get("metrics")
+            public_result = {
+                key: value
+                for key, value in optimization_result.items()
+                if key != "warm_start_data"
+            }
             if verification_result.get("verification_status") != "verified":
                 failed_checks = [
                     name
                     for name, check in verification_result.get("checks", {}).items()
                     if not check.get("passed")
                 ]
-                points.append(
-                    {
-                        **point,
-                        "status": "failed",
-                        "optimization_status": optimization_status,
-                        "verification_status": verification_result.get(
-                            "verification_status",
-                            "failed",
-                        ),
-                        "feasible": False,
-                        "reason": (
-                            "Independent verification failed"
-                            + (
-                                f": {', '.join(failed_checks)}"
-                                if failed_checks
-                                else "."
-                            )
-                        ),
-                        "solver_diagnostics": optimization_result.get("solver"),
-                    }
-                )
+                unverified_point = {
+                    **point,
+                    # The optimizer returned a transfer that satisfies its own
+                    # model, but TudatPy did not reproduce it within tolerance:
+                    # keep its result for inspection, flagged as unverified.
+                    "status": "unverified",
+                    "optimization_status": optimization_status,
+                    "verification_status": verification_result.get(
+                        "verification_status",
+                        "failed",
+                    ),
+                    "feasible": False,
+                    "reason": (
+                        "Converged, but independent verification failed"
+                        + (
+                            f": {', '.join(failed_checks)}"
+                            if failed_checks
+                            else "."
+                        )
+                    ),
+                    "solver_diagnostics": optimization_result.get("solver"),
+                    "optimization_result": public_result,
+                    "verification_result": verification_result,
+                }
+                if isinstance(metrics, dict):
+                    for key in ("final_mass_kg", "propellant_consumed_kg"):
+                        value = metrics.get(key)
+                        if isinstance(value, (float, int)) and isfinite(value):
+                            unverified_point[key] = value
+                points.append(unverified_point)
                 continue
 
-            metrics = optimization_result.get("metrics")
             propellant_consumed = (
                 metrics.get("propellant_consumed_kg")
                 if isinstance(metrics, dict)
@@ -272,11 +286,7 @@ class PorkchopGridService:
                     "final_mass_kg": final_mass,
                     "propellant_consumed_kg": propellant_consumed,
                     "solver_diagnostics": optimization_result.get("solver"),
-                    "optimization_result": {
-                        key: value
-                        for key, value in optimization_result.items()
-                        if key != "warm_start_data"
-                    },
+                    "optimization_result": public_result,
                     "verification_result": verification_result,
                 }
             )

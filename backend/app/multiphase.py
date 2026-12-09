@@ -1235,30 +1235,54 @@ class MultiPhaseTranscription:
         # An unconverged final iterate (for example Maximum_Iterations_Exceeded
         # after a stall) is still kept when it satisfies every constraint: it
         # is a valid transfer whose optimality is not proven.
-        try:
-            equality_values = np.concatenate(batch_values(value_of, equalities))
-            inequality_values = np.concatenate(batch_values(value_of, inequalities))
-            maximum_violation = max(
-                float(np.max(np.abs(equality_values))),
-                max(0.0, -float(np.min(inequality_values))),
+        def evaluate(values: Callable[[Any], Any]) -> tuple[dict[str, Any], float, bool] | None:
+            try:
+                equality_values = np.concatenate(batch_values(values, equalities))
+                inequality_values = np.concatenate(batch_values(values, inequalities))
+                violation = max(
+                    float(np.max(np.abs(equality_values))),
+                    max(0.0, -float(np.min(inequality_values))),
+                )
+                if not np.isfinite(violation):
+                    raise ValueError("non-finite constraint values")
+                result = self._candidate(setup, variables, values)
+            except (RuntimeError, ValueError):
+                return None
+            ok = (
+                violation <= FEASIBILITY_TOLERANCE
+                and result["minimum_mass_kg"] >= request.dry_mass_kg - 1e-6
+                and result["minimum_distance_margin_km"] >= -1e-3
             )
-            if not np.isfinite(maximum_violation):
-                raise ValueError("non-finite constraint values")
-            candidate = self._candidate(setup, variables, value_of)
-        except (RuntimeError, ValueError):
-            if solution is None:
-                return {"attempt": attempt, "candidate": None, "values": None}
-            raise
+            return result, violation, ok
+
+        evaluated = evaluate(value_of)
+        if evaluated is None and solution is not None:
+            raise RuntimeError("A converged stage-2 solution could not be evaluated.")
         attempt["optimality"] = optimality_of(attempt["termination_status"])
+        source = "maximum_final_mass_stage"
+        if (evaluated is None or not evaluated[2]) and warm_values is not None:
+            # Stage 2 lost feasibility (for example it diverged before the
+            # iteration limit). The stage-1 transfer it started from, with the
+            # n-body throttles scaled by k, is itself a feasible transfer at
+            # the available thrust: return it, flagged as not optimal.
+            assignments = [
+                ca.vec(variable) == ca.DM(np.asarray(value, dtype=float).reshape(-1))
+                for variable, value in zip(registry, warm_values)
+            ]
+            fallback = evaluate(lambda expression: opti.value(expression, assignments))
+            if fallback is not None and fallback[2]:
+                evaluated = fallback
+                source = "minimum_thrust_stage"
+                attempt["optimality"] = "not_proven"
+        if evaluated is None:
+            return {"attempt": attempt, "candidate": None, "values": None}
+        candidate, maximum_violation, feasible = evaluated
         candidate["optimality"] = attempt["optimality"]
-        feasible = (
-            maximum_violation <= FEASIBILITY_TOLERANCE
-            and candidate["minimum_mass_kg"] >= request.dry_mass_kg - 1e-6
-            and candidate["minimum_distance_margin_km"] >= -1e-3
-        )
+        candidate["source"] = source
         attempt.update(
             {
                 "feasible": feasible,
+                "candidate_source": source,
                 "maximum_constraint_violation": maximum_violation,
                 "terminal_position_residual_km": candidate["terminal_position_residual_km"],
                 "terminal_velocity_residual_km_s": candidate["terminal_velocity_residual_km_s"],
@@ -2026,7 +2050,9 @@ def solve_multiphase(
         # Keep the stage-1 trajectory at k = 1: throttle sigma becomes k*sigma.
         warm_values = [np.array(value, copy=True) for value in first["values"]]
         for position in first["thrust_scaled_positions"]:
-            warm_values[position] = warm_values[position] * multiplier
+            # k <= 1 + 1e-6, so clipping to the throttle bound changes nothing
+            # beyond the feasibility tolerance.
+            warm_values[position] = np.minimum(warm_values[position] * multiplier, 1.0)
         outcome = transcription.solve(
             setup, guess_index, MAXIMUM_MASS_STAGE, warm_values=warm_values
         )
@@ -2064,7 +2090,14 @@ def solve_multiphase(
         )
         optimization_status = status
     reason = None if best is not None else (" ".join(dict.fromkeys(reasons)) or None)
-    if best is not None and best["optimality"] == "not_proven":
+    if best is not None and best.get("source") == "minimum_thrust_stage":
+        reason = (
+            f"The maximum-final-mass stage stopped ({best['attempt']['termination_status']}) "
+            "without a feasible iterate; the returned transfer is the feasible "
+            "minimum-thrust-stage solution at the available thrust, so its final "
+            "mass is not optimized."
+        )
+    elif best is not None and best["optimality"] == "not_proven":
         reason = (
             f"IPOPT stopped ({best['attempt']['termination_status']}) before proving "
             "optimality; the returned transfer satisfies every constraint, but a "

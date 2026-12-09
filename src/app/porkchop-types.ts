@@ -2,6 +2,7 @@ export type GridPointStatus =
   | "pending"
   | "running"
   | "verified"
+  | "unverified"
   | "infeasible"
   | "failed";
 
