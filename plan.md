@@ -330,8 +330,11 @@ verified solutions, including `feasible_unconverged` ones; their IPOPT
 termination status stays visible so that unproven optimality is not mistaken
 for an optimum. Infeasible, failed, or unverified solutions shall be
 visually distinguished and shall not be assigned a misleading propellant
-value. An `infeasible` label from IPOPT's `Infeasible_Problem_Detected` is
-local to the initial guess, not a proof that no transfer exists.
+value. IPOPT's `Infeasible_Problem_Detected` is local to the initial guess,
+not a proof that no transfer exists, so such a point is shown as `failed`
+with a reason saying a transfer is not ruled out. `infeasible` is reserved
+for screened points and for points whose converged minimum-thrust stage
+needs more than the available thrust.
 
 Before optimizing, each point is screened with a low-thrust delta-v and
 burn-time estimate (formulation document, Section 5a). A point that is clearly
@@ -341,8 +344,11 @@ engineering estimate, not a proof of infeasibility.
 
 Results shall be displayed progressively as calculations finish. The
 application should parallelize independent grid-point calculations where
-the hosting environment permits. Neighboring successful solutions may be
-used as warm starts where appropriate.
+the hosting environment permits. Each point is first seeded from its nearest
+already-solved neighbour (spiral phases and boundary longitudes; formulation
+document, Section 9.6), falling back to the cold seed if that attempt does not
+produce an accepted transfer. A point whose neighbour seed fails therefore
+takes up to two solves.
 
 ### 7.3 Selecting a precomputed grid point
 

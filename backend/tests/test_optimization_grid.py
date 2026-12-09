@@ -246,3 +246,39 @@ def test_grid_endpoint_returns_503_when_tudat_preflight_fails(
     assert response.json()["detail"] == (
         "TudatPy is required for independent verification."
     )
+
+
+def test_local_infeasibility_is_reported_as_failed_not_infeasible() -> None:
+    optimizer = FakeOptimizer()
+    optimizer.result = {
+        "status": "failed",
+        "optimization_status": "failed",
+        "reason": "The minimum-thrust stage stopped (Infeasible_Problem_Detected).",
+        "solver": {"termination_status": "Infeasible_Problem_Detected"},
+    }
+    service = PorkchopGridService(optimizer, FakeVerifier())
+
+    point = service.run_batch(build_grid_request(batch_offset=1, batch_size=1))["points"][0]
+
+    assert point["status"] == "failed"
+    assert "not ruled out" in point["reason"]
+    assert "minimum-thrust stage" in point["reason"]
+
+
+def test_verified_point_hides_warm_start_data_but_seeds_the_next_point() -> None:
+    optimizer = FakeOptimizer()
+    optimizer.result = {
+        **optimizer.result,
+        "trajectory": [],
+        "control_history": [],
+        "warm_start_data": {"nbody": {}},
+    }
+    service = PorkchopGridService(optimizer, FakeVerifier())
+
+    point = service.run_batch(build_grid_request(batch_offset=1, batch_size=1))["points"][0]
+
+    assert point["status"] == "verified"
+    assert "warm_start_data" not in point["optimization_result"]
+    assert service.last_warm_start == {
+        "trajectory": [], "control_history": [], "warm_start_data": {"nbody": {}},
+    }

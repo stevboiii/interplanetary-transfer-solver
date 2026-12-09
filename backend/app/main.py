@@ -117,12 +117,29 @@ def run_point_process(
             job["last_exit_code"] = process.exitcode
 
 
+def nearest_seed(seeds: dict[int, dict[str, Any]], offset: int) -> dict[str, Any] | None:
+    """The solved point nearest to ``offset`` in the grid (fewest window
+    steps; ties prefer the same departure epoch, then the latest point)."""
+    if not seeds:
+        return None
+    departure, arrival = divmod(offset, GRID_SIZE)
+
+    def rank(index: int) -> tuple[int, int, int]:
+        other_departure, other_arrival = divmod(index, GRID_SIZE)
+        distance = abs(other_departure - departure) + abs(other_arrival - arrival)
+        return (distance, 0 if other_departure == departure else 1, -index)
+
+    return seeds[min(seeds, key=rank)]
+
+
 def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
-    """Run the grid points in order, one worker process per point."""
+    """Run the grid points in order, one worker process per point. Each point
+    is seeded with the solution of its nearest solved neighbour."""
     with grid_jobs_lock:
         job = grid_jobs[job_id]
-    warm_start: dict[str, Any] | None = None
+    seeds: dict[int, dict[str, Any]] = {}
     for offset in range(request.batch_offset, GRID_POINT_COUNT):
+        warm_start = nearest_seed(seeds, offset)
         with grid_jobs_lock:
             if job["stop_requested"]:
                 job["status"] = "stopped"
@@ -137,13 +154,14 @@ def run_grid_job(job_id: str, request: PorkchopGridBatchRequest) -> None:
             if message is None:
                 job["points"].append(crashed_point(request, offset, job["last_exit_code"]))
                 job["next_offset"] = offset + 1
-                warm_start = None
                 continue
             if message[0] == "failed":
                 job["error"] = message[1]
                 job["status"] = "failed"
                 return
-            _, points, next_offset, warm_start = message
+            _, points, next_offset, point_seed = message
+            if point_seed is not None:
+                seeds[offset] = point_seed
             job["points"].extend(points)
             job["next_offset"] = next_offset
     with grid_jobs_lock:

@@ -7,6 +7,7 @@ from app.ephemeris import Body
 from app.optimization import TransferOptimizer
 from app.orbits import OrbitService
 from app.schemas import TransferOptimizationRequest
+from app import multiphase
 from app.multiphase import MultiPhaseTranscription
 from app.screening import ScreeningResult
 
@@ -138,6 +139,50 @@ def test_multiphase_setup_places_spirals_between_endpoint_orbits_and_switch() ->
     assert times[-1] == pytest.approx(600 * 86400 - capture.seed.duration)
 
 
+def test_neighbor_spirals_seed_the_spiral_phases_and_cruise_ends() -> None:
+    ephemeris = CircularEphemeris()
+    optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
+    request = multiphase_request()
+    transfer = optimizer.prepare_transfer(request)
+    transcription = MultiPhaseTranscription(optimizer, request, transfer)
+    setup = transcription.build_setup()
+    transcription.build_seed(setup, 0.0)
+    escape = setup.escape
+    count = escape.elements
+    scale = np.array([escape.length_unit, 1, 1, 1, 1])
+
+    def spiral(phase, duration):
+        nodes = [
+            np.concatenate((
+                phase.seed.elements_at(phase.seed.duration * index / count) / scale,
+                [phase.seed.mass_at(phase.seed.duration * index / count) / request.initial_mass_kg],
+            )).tolist()
+            for index in range(count + 1)
+        ]
+        return {
+            "elements": count, "length_unit_km": phase.length_unit,
+            "duration_seconds": duration, "nodes": nodes,
+            "collocation": [[node] * 3 for node in nodes[:-1]],
+            "weights": [[2.0, 0, 0, 0, 0]] * count, "throttles": [0.9] * count,
+            "commands": [],
+        }
+
+    neighbor = {
+        "transcription": multiphase.TRANSCRIPTION,
+        "initial_mass_kg": request.initial_mass_kg,
+        "departure_body": "earth", "arrival_body": "mars",
+        "escape": spiral(escape, 1.2 * escape.seed.duration),
+        "capture": None,
+        "longitude_escape": 1.0, "longitude_capture": None,
+    }
+    assert transcription.build_seed(setup, 0.0, neighbor=neighbor)
+    assert setup.escape.seed.duration == pytest.approx(neighbor["escape"]["duration_seconds"])
+    assert setup.cruise.start_elapsed == pytest.approx(setup.escape.seed.duration)
+
+    mismatched = {**neighbor, "escape": {**neighbor["escape"], "elements": count + 1}}
+    assert not transcription.build_seed(setup, 0.0, neighbor=mismatched)
+
+
 def test_optimizer_screens_out_underpowered_interplanetary_transfer() -> None:
     ephemeris = CircularEphemeris()
     optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
@@ -193,7 +238,7 @@ def test_multiphase_thrust_continuation_orchestration(
     calls: list[tuple[str, object]] = []
 
     def fake_solve(self, setup, guess_index, stage=multiphase.MAXIMUM_MASS_STAGE,
-                   warm_values=None):
+                   warm_values=None, neighbor=None):
         calls.append((stage, warm_values))
         if stage == multiphase.MINIMUM_THRUST_STAGE:
             return {
@@ -225,6 +270,68 @@ def test_multiphase_thrust_continuation_orchestration(
         np.testing.assert_allclose(warm[1], [5.0])
         continuation = result["initial_guess_attempts"][1]["continuation"]
         assert continuation["minimum_thrust_stage"]["thrust_multiplier"] == 0.8
+
+
+@pytest.mark.parametrize("neighbor_feasible", [True, False])
+def test_multiphase_tries_neighbor_seed_before_cold_seed(
+    monkeypatch: pytest.MonkeyPatch, neighbor_feasible: bool
+) -> None:
+    from app import multiphase
+
+    ephemeris = CircularEphemeris()
+    optimizer = TransferOptimizer(ephemeris, OrbitService(ephemeris))
+    monkeypatch.setattr(
+        optimizer,
+        "screen",
+        lambda request, transfer: ScreeningResult(True, None, {"applied": False}),
+    )
+    seeds: list[object] = []
+
+    def fake_solve(self, setup, guess_index, stage=multiphase.MAXIMUM_MASS_STAGE,
+                   warm_values=None, neighbor=None):
+        if stage == multiphase.MINIMUM_THRUST_STAGE:
+            seeds.append(neighbor)
+            multiplier = 0.95 if (neighbor is not None and neighbor_feasible) else 2.0
+            return {
+                "attempt": _fake_attempt(stage, multiplier),
+                "candidate": None,
+                "values": [np.array([1.0])],
+                "thrust_scaled_positions": [0],
+            }
+        return {
+            "attempt": _fake_attempt(stage, None),
+            "candidate": {
+                "feasible": True, "final_mass_kg": 700.0, "optimality": "optimal",
+                "maximum_constraint_violation": 0.0,
+                "terminal_position_residual_km": 0.0,
+                "terminal_velocity_residual_km_s": 0.0, "minimum_mass_kg": 700.0,
+                "minimum_distance_margin_km": 1.0, "phase_durations_seconds": {},
+                "arrival_true_anomaly_deg": 0.0, "arrival_phase_definition": "",
+                "minimum_distance": {}, "control_history": [], "phases": {},
+                "trajectory": [], "warm_start_data": {"marker": 1},
+                "attempt": _fake_attempt(stage, None),
+            },
+        }
+
+    monkeypatch.setattr(multiphase.MultiPhaseTranscription, "solve", fake_solve)
+    monkeypatch.setattr(
+        multiphase.MultiPhaseTranscription,
+        "build_seed",
+        lambda self, setup, longitude, neighbor=None: neighbor is not None,
+    )
+    neighbor = {"transcription": multiphase.TRANSCRIPTION}
+    result = optimizer.optimize(
+        multiphase_request(), warm_start={"warm_start_data": neighbor}
+    )
+
+    if neighbor_feasible:
+        # The neighbour seed solved the point: the cold seed is not run.
+        assert seeds == [neighbor]
+        assert result["status"] == "optimized"
+        assert result["warm_start_data"] == {"marker": 1}
+    else:
+        assert seeds == [neighbor, None]
+        assert result["status"] == "infeasible"
 
 
 def test_final_ipopt_iteration_diagnostics_use_last_iteration_and_log_mu() -> None:

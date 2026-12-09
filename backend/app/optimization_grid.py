@@ -13,6 +13,14 @@ GRID_SIZE = 5
 GRID_POINT_COUNT = GRID_SIZE * GRID_SIZE
 
 
+WARM_START_KEYS = ("trajectory", "control_history", "arrival_phase", "warm_start_data")
+
+
+def warm_start_of(result: dict[str, Any]) -> dict[str, Any]:
+    """The parts of an optimized result that seed a neighbouring point."""
+    return {key: result[key] for key in WARM_START_KEYS if key in result}
+
+
 class PorkchopGridService:
     def __init__(
         self,
@@ -119,7 +127,7 @@ class PorkchopGridService:
                 and isinstance(optimization_result.get("trajectory"), list)
                 and isinstance(optimization_result.get("control_history"), list)
             ):
-                self.last_warm_start = optimization_result
+                self.last_warm_start = warm_start_of(optimization_result)
 
             optimization_status = optimization_result.get(
                 "optimization_status",
@@ -131,15 +139,11 @@ class PorkchopGridService:
                 if isinstance(solver_diagnostics, dict)
                 else None
             )
-            solver_detected_infeasibility = (
-                termination_status == "Infeasible_Problem_Detected"
-            )
-            if (
-                optimization_result.get("status") == "infeasible"
-                or solver_detected_infeasibility
-            ):
-                if solver_detected_infeasibility:
-                    optimization_status = "infeasible"
+            # IPOPT's Infeasible_Problem_Detected only means that its
+            # restoration phase converged to a point of local infeasibility
+            # from this initial guess; it does not prove that no transfer
+            # exists, so such points are failures, not infeasible points.
+            if optimization_result.get("status") == "infeasible":
                 points.append(
                     {
                         **point,
@@ -149,11 +153,7 @@ class PorkchopGridService:
                         "feasible": False,
                         "reason": (
                             optimization_result.get("reason")
-                            or (
-                                "IPOPT detected an infeasible optimization problem."
-                                if solver_detected_infeasibility
-                                else "The optimizer did not find a feasible trajectory."
-                            )
+                            or "The optimizer did not find a feasible trajectory."
                         ),
                         "screening": optimization_result.get("screening"),
                         "solver_diagnostics": solver_diagnostics,
@@ -161,6 +161,15 @@ class PorkchopGridService:
                 )
                 continue
             if optimization_result.get("status") != "optimized":
+                reason = optimization_result.get("reason") or (
+                    "The optimizer failed to produce a solution."
+                )
+                if termination_status == "Infeasible_Problem_Detected":
+                    reason = (
+                        "IPOPT converged to a point of local infeasibility "
+                        "(Infeasible_Problem_Detected) from this initial guess; a "
+                        "feasible transfer is not ruled out. " + reason
+                    )
                 points.append(
                     {
                         **point,
@@ -168,7 +177,7 @@ class PorkchopGridService:
                         "optimization_status": optimization_status,
                         "verification_status": "not_eligible",
                         "feasible": False,
-                        "reason": "The optimizer failed to produce a solution.",
+                        "reason": reason,
                         "solver_diagnostics": optimization_result.get("solver"),
                     }
                 )
@@ -263,7 +272,11 @@ class PorkchopGridService:
                     "final_mass_kg": final_mass,
                     "propellant_consumed_kg": propellant_consumed,
                     "solver_diagnostics": optimization_result.get("solver"),
-                    "optimization_result": optimization_result,
+                    "optimization_result": {
+                        key: value
+                        for key, value in optimization_result.items()
+                        if key != "warm_start_data"
+                    },
                     "verification_result": verification_result,
                 }
             )

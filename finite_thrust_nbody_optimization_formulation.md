@@ -61,6 +61,10 @@ many backtracking line-search steps and growing dual infeasibility. With the
 slack, every constraint and the dynamics are smooth, and mass flow is linear in
 \(\sigma_k\).
 
+This control model is the single-phase transcription's. The multi-phase
+cruise phase H uses a throttle times a unit direction instead
+(Section 9.4), which removes the cone and its degeneracy at coast.
+
 For a constant-performance engine, \(\bar T\) and \(I_{sp}\) are the request's
 fixed thrust and specific impulse. For a variable-performance engine, a command
 \(c_k\in[0,1]\) selects thrust and specific impulse using piecewise-linear
@@ -252,8 +256,8 @@ not a feasible solution of the full NLP. Additional requested initial guesses
 use alternative phase/control seeds. Interplanetary transfers use the seed of
 Section 9.6.
 
-For grid points, the last optimizer result with `status="optimized"` is used to
-seed the next eligible point, whether or not independent verification of that
+For grid points, the optimizer result with `status="optimized"` nearest in the
+grid (Section 9.6) is used to seed the next eligible point, whether or not independent verification of that
 point succeeded. The seed's trajectory and element controls are interpolated
 onto the next point's mesh and shifted to its departure state. If the seed
 cannot be read, the linear guess is used instead.
@@ -266,7 +270,8 @@ still runs, seeded by the last successful coarse or neighboring grid solution
 when one exists. The requested-mesh solve uses the request's iteration and
 initial-guess settings. Single-transfer optimization does not apply this grid
 continuation workflow, and interplanetary grid points skip it: each is solved
-directly by the multi-phase transcription, which builds its own seed.
+directly by the multi-phase transcription, seeded first from its nearest
+solved neighbour (Section 9.6).
 
 ## 7. Acceptance and independent verification
 
@@ -284,9 +289,11 @@ all of these checks pass:
 - Minimum sampled clearance margin no worse than \(-10^{-3}\) km.
 
 An IPOPT `Infeasible_Problem_Detected` termination is not proof that the
-physical transfer is impossible. In grid results this termination is labeled
-`infeasible`; other unsuccessful solver terminations remain failed optimization
-results. IPOPT reaches this status from its restoration phase, which minimizes
+physical transfer is impossible. In grid results such a point is `failed`,
+with a `reason` saying that IPOPT converged to a point of local infeasibility
+from this initial guess and that a feasible transfer is not ruled out. A grid
+point is `infeasible` only when the optimizer itself says so (screening, or a
+converged minimum-thrust stage needing more than the available thrust). IPOPT reaches this status from its restoration phase, which minimizes
 constraint violation with added slack variables. The `inf_pr` and `inf_du` of
 the last reported iterations then describe that restoration problem, so small
 values (for example \(10^{-8}\)) mean restoration converged to a local minimum
@@ -493,9 +500,36 @@ inside the endpoint body's sphere of influence.
 
 ### 9.4 Regularized n-body phase H
 
-H uses the full dynamics of Section 2: all force bodies as point masses, the
-thrust-vector control with throttle slack (\(\sigma_k^2\geq\|\mathbf u_k\|^2\))
-and the same mass flow. Time is a state. The independent variable \(s\) obeys
+H uses the gravity model of Section 2 (all force bodies as point masses).
+Its control on element \(k\) is a throttle \(\sigma_k\in[0,1]\) and a unit
+direction \(\mathbf d_k\) with \(\mathbf d_k^T\mathbf d_k=1\) (an equality
+row labelled `thrust_direction_normalization`), so that
+
+\[
+\mathbf a_T=\frac{\bar T(c_k)}{1000m}\,\sigma_k\mathbf d_k,
+\qquad
+\dot m=-\frac{\bar T(c_k)}{I_{sp}(c_k)g_0}\,\sigma_k .
+\]
+
+Delivered thrust and propellant flow are the same \(\sigma_k\), exactly as in
+the spirals (throttle times unit-norm steering weights). The control history
+reports \(\sigma_k\) as the activity fraction and \(\mathbf d_k/\|\mathbf d_k\|\)
+as the direction; `maximum_direction_norm_error` reports
+\(\max_k|\|\mathbf d_k\|-1|\) (at most \(10^{-7}\) at an accepted point).
+
+This replaced the throttle cone \(\sigma_k^2\geq\|\mathbf u_k\|^2\) of the
+single-phase model. At a coast element (\(\sigma_k=\mathbf u_k=0\)) the cone
+row has a zero gradient, so its multiplier is undetermined and the KKT system
+is degenerate; with the bound \(\sigma_k\geq0\) also active, no constraint
+qualification holds there. A smoothed cone
+\(\sigma_k+\epsilon\geq\sqrt{\|\mathbf u_k\|^2+\epsilon^2}\) would restore the
+gradient but admits \(\|\mathbf u_k\|\) up to \(\sigma_k+\epsilon\): thrust
+not paid for by propellant. Over a cruise burning about 170 kg that is about
+0.017 kg for \(\epsilon=10^{-4}\), above the 0.01 kg mass tolerance of
+independent verification. The unit-direction form is exact and every
+constraint keeps a nonzero gradient; what remains at a coast element is a free
+direction \(\mathbf d_k\), which the steering-smoothness term of Section 9.7
+pins. Time is a state. The independent variable \(s\) obeys
 
 \[
 \frac{dt}{ds}=g(\mathbf r,t)=\left(\sum_{b\in\mathcal B}\frac{\mu_b}{\|\mathbf r-\mathbf r_b(t)\|^3}+\frac{1}{T_{cap}^2}\right)^{-1/2},
@@ -520,10 +554,11 @@ be evaluated and differentiated at the variable node times. Scaling:
 \(\hat m=m/m_0\), \(\hat t=(t-t_0)/10^6\) s. The NLP tolerance \(10^{-7}\) is
 then 0.1 km, 0.1 mm/s, \(10^{-7}m_0\) and 0.1 s.
 
-Controls are bounded by \(\sigma_k\in[0,1]\) and \(\mathbf u_k\in[-1,1]^3\) in
-addition to the cone. The cone \(\sigma_k^2-\|\mathbf u_k\|^2\geq0\) is not
-concave, so its linearization does not bound \(\mathbf u_k\); without the box,
-early Newton steps moved \(\mathbf u_k\) to magnitudes above 10.
+Controls are bounded by \(\sigma_k\in[0,1]\) and \(\mathbf d_k\in[-1,1]^3\)
+in addition to the normalization. The normalization alone leaves directions
+tangent to the unit sphere free in a Newton step, so the box keeps early steps
+bounded (with the earlier cone, steps without such a box reached magnitudes
+above 10).
 
 Clearance in H uses the full Section 3 radii for every force body with no
 exemptions, as \(d_b/(\kappa_bR_b)-1\geq0\) at every node and collocation
@@ -594,12 +629,13 @@ the element (9 samples, trapezoid rule).
       problem fails or needs a larger peak.
   - The bridge's thrust is the shape's required acceleration minus solar
     gravity. It is not clipped to the engine; Section 9.7 absorbs the excess.
-  - The n-body throttle is seeded at \(\min(1,\|\mathbf u_k\|+0.3)\). The
-    slack matters on ballistic seed arcs, where \(\mathbf u_k=0\): at
-    \(\mathbf u_k=0\) the cone row \(\sigma_k^2-\|\mathbf u_k\|^2\) has zero
-    gradient in \(\mathbf u_k\) and gradient \(2\sigma_k\) in \(\sigma_k\). With
-    a thin slack (\(10^{-3}\)) the first IPOPT steps diverged (\(\alpha\approx10^{-4}\),
-    Hessian regularization \(10^7\)). With 0.3 they were full steps.
+  - The n-body throttle is seeded at \(\min(1,\|\mathbf u_k\|)\) and the
+    direction at \(\mathbf u_k/\|\mathbf u_k\|\), where \(\mathbf u_k\) is the
+    element's seed thrust divided by the engine thrust and by the stage-1
+    seed multiplier. On ballistic seed arcs (\(\|\mathbf u_k\|\leq10^{-9}\))
+    the direction is the seed velocity direction. (The earlier cone model
+    needed a throttle seed of \(\|\mathbf u_k\|+0.3\) because its row had a zero
+    gradient at \(\mathbf u_k=0\); the unit-direction form has no such row.)
     With fixed epochs and poor planetary phasing, every shape needs far more
     than the engine. For example, a 405-day cruise that must cover 182° of
     heliocentric longitude needs about 16 km/s of impulsive \(\Delta v\). Stage 1
@@ -608,14 +644,45 @@ the element (9 samples, trapezoid rule).
 - Additional `initial_guess_count` attempts use boundary longitudes \(\pi\)
   and \(\pi/2\).
 
+**Neighbouring grid point.** In a porkchop grid each point is first tried
+from the solution of its nearest already-solved point (fewest window steps;
+ties prefer the same departure epoch, then the most recent point). Every
+optimized multi-phase result carries `warm_start_data`: the scaled node and
+collocation states, steering weights, throttles, commands and durations of the
+spiral phases, and the boundary longitudes \(L_{EH}\), \(L_{HC}\). The grid
+keeps it server side (it is removed from the point sent to the browser).
+
+A neighbour fits when the transcription, initial mass, bodies, spiral mesh
+sizes, spiral length units (the endpoint orbits) and engine kind match. The E
+and C seeds of the first attempt are then the neighbour's spirals (mean
+elements and masses interpolated over its nodes, its durations), the boundary
+longitudes are the neighbour's, and the H seed (Section 9.6 above) and its
+mesh are built as usual between those spiral end states. Inside the NLP the
+spiral nodes, collocation states, weights (renormalized) and throttles are set
+to the neighbour's values. So the seed is as consistent as the cold seed in H
+and starts the spirals, where most of the iterations are spent, at a solved
+neighbour. In an Earth–Mars test this seed's largest scaled defect was 0.73
+against 0.88 for the cold seed, with exact phase links.
+
+The n-body states are not taken from the neighbour. Mapping them to new
+epochs (rotation about the orbit normal, radius scaling, time stretch,
+body-relative motion inside each sphere of influence) left defects of 5 to 70
+scaled units wherever the mapped path crossed from the heliocentric to the
+body-relative mapping, worse than the cold seed.
+
+If the neighbour-seeded attempt yields an accepted transfer, the cold seed
+of guess 0 is skipped; otherwise it runs as well. Further `initial_guess_count`
+guesses always run from cold seeds.
+
 ### 9.7 Thrust continuation
 
 Low-thrust seeds are rarely dynamically feasible. In particular, the Hermite
 bridge typically needs two to five times the available thrust. Each attempt
 therefore solves two NLPs:
 
-1. **Minimum-thrust stage.** Thrust acceleration in phase H is multiplied by a
-   decision variable \(k\geq0.9\), and mass flow is not. The spirals use the
+1. **Minimum-thrust stage.** Thrust acceleration and mass flow in phase H are
+   both multiplied by a decision variable \(k\geq0.9\): an engine with \(k\)
+   times the thrust at the same specific impulse. The spirals use the
    real engine, because their seeds are exact integrations at 0.95 throttle and
    are already consistent. The objective is \(\min\ k\). The seed sets \(k\) to 1.1 times its largest
    thrust demand, so the seed's thrust is attainable. If the converged
@@ -643,9 +710,30 @@ therefore solves two NLPs:
    gives the thrust multiple reached and says that a lower multiple was not
    ruled out.
 2. **Maximum-mass stage.** \(k=1\) and \(\min -\hat m_f\), warm-started from
-   stage 1 with the n-body thrust controls multiplied by \(k^*\). The
-   delivered thrust \(k^*\bar T\mathbf u\) is unchanged, so the warm start
+   stage 1 with the n-body throttles multiplied by \(k^*\). Delivered thrust
+   \(k^*\sigma\bar T\mathbf d\) and mass flow are unchanged, so the warm start
    reproduces the stage-1 trajectory exactly and is feasible.
+
+**Steering smoothness.** Both stages add to the objective
+
+\[
+\rho\Big(\sum_k\|\mathbf d_{k+1}-\mathbf d_k\|^2
++\sum_{P\in\{E,C\}}\sum_k\|\mathbf w^P_{k+1}-\mathbf w^P_k\|^2\Big),
+\qquad \rho=10^{-6},
+\]
+
+over neighbouring elements of the H directions and of the spiral steering
+weights. Where the engine coasts, the steering does not affect the dynamics,
+so without this term those directions are flat in the Lagrangian; IPOPT then
+drifted along them. In one Earth–Mars point it took full steps for thousands of
+iterations while the primal violation grew about ninefold per step and snapped
+back every five iterations, with the dual residual pinned at
+\(2\times10^{-4}\), above both \(10\mu\) and the acceptable tolerance. The
+largest remaining residual there was a spiral steering normalization row. The
+term pins coasting directions to their neighbours. Its value is reported per
+attempt as `steering_smoothness_penalty` (scaled objective units, where
+\(10^{-6}\) corresponds to \(10^{-6}m_0\) of final mass in stage 2), and its
+effect on final mass is below the reported precision.
 
 Both stages use the IPOPT settings of Section 5. Stage 2 enables CasADi's
 `detect_simple_bounds`, so single-variable rows reach IPOPT as variable bounds
@@ -656,9 +744,11 @@ the iteration callback received arrays whose sizes did not match its declared
 reported under the attempt's `continuation`.
 
 **Acceptable-level termination.** At a maximum-mass optimum the engine coasts
-on some elements. There the throttle cone \(\sigma^2-|\mathbf u|^2\ge0\) has a
-zero gradient (\(\sigma=\mathbf u=0\)) and the spiral steering weights do not
-affect the dynamics, so the KKT system is degenerate. IPOPT then stalls with
+on some elements. There the steering does not affect the dynamics (and, with
+the earlier H cone \(\sigma^2-|\mathbf u|^2\ge0\), a row had zero gradient),
+so the KKT system is degenerate. The H control model and the steering
+smoothness term above address the cause; acceptable-level termination remains
+the safeguard. IPOPT then stalls with
 full steps, a primal violation near \(10^{-10}\) and a dual residual pinned
 just above \(10\,\mu\), so \(\mu\) never decreases (observed: dual residual
 \(1.96\times10^{-5}\) at \(\log_{10}\mu=-5.73\) for thousands of iterations).

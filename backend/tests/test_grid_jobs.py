@@ -111,3 +111,15 @@ def test_solve_grid_point_runs_one_point_with_its_warm_start() -> None:
     message = solve_grid_point(grid, build_grid_request(batch_offset=0, batch_size=3), 7, {"from": 6})
     assert grid.calls == [(7, 1, {"from": 6})]
     assert message == ("batch", [{"flat_index": 7}], 8, {"from": 7})
+
+
+def test_nearest_seed_prefers_closest_point_on_the_same_departure_row() -> None:
+    seeds = {index: {"from": index} for index in (0, 2, 4, 7)}
+    # Point 3 (D1, A4): points 2 and 4 are one step away on the same row;
+    # the later one wins the tie.
+    assert main.nearest_seed(seeds, 3) == {"from": 4}
+    # Point 5 (D2, A1): point 0 (D1, A1) is the only one a single step away.
+    assert main.nearest_seed(seeds, 5) == {"from": 0}
+    # Point 12 (D3, A3): point 7 (D2, A3) is one step away.
+    assert main.nearest_seed(seeds, 12) == {"from": 7}
+    assert main.nearest_seed({}, 3) is None

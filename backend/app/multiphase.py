@@ -77,9 +77,12 @@ THRUST_MULTIPLIER_FLOOR = 0.9
 """Stage 1 stops lowering k here: it only needs a feasible point with margin."""
 SPIRAL_SEED_THROTTLE = 0.95
 SEED_THRUST_SAMPLES = 9
-THROTTLE_SEED_MARGIN = 0.3
-"""Seed throttle slack sigma - |u| in the n-body phase. A thin slack at u = 0
-(ballistic seed arcs) makes the cone row degenerate and IPOPT diverge."""
+SEED_DIRECTION_MINIMUM = 1e-9
+"""Below this seed thrust fraction an element's direction seed is the seed
+velocity direction instead of the (undefined) thrust direction."""
+STEERING_SMOOTHING_WEIGHT = 1e-6
+"""Weight of the steering-smoothness penalty (sum of squared changes of the
+unit steering vectors between neighbouring elements) in the scaled objective."""
 MAXIMUM_SEED_THRUST_CHANGE = 0.5
 """Largest change of the seed's required thrust within one n-body element,
 as a fraction of the engine thrust."""
@@ -286,7 +289,42 @@ class MultiPhaseTranscription:
         )
 
     # ------------------------------------------------------------------ seed
-    def build_seed(self, setup: Setup, longitude_seed: float) -> None:
+    def build_seed(
+        self,
+        setup: Setup,
+        longitude_seed: float,
+        neighbor: dict[str, Any] | None = None,
+    ) -> bool:
+        """Build the seed of every phase and the n-body mesh.
+
+        With ``neighbor`` (a neighbouring grid point's ``warm_start_data``)
+        the spiral phases that fit are taken from it (durations, mean
+        elements, masses, boundary longitudes) and the n-body seed is built
+        between their end states. Returns whether a neighbour spiral was used;
+        when a neighbour seed does not fit the transfer, nothing is changed
+        and False is returned.
+        """
+        if neighbor is not None:
+            escape = self._neighbor_spiral(setup.escape, neighbor, "escape")
+            capture = self._neighbor_spiral(setup.capture, neighbor, "capture")
+            if escape is None and capture is None:
+                return False
+            try:
+                self._build_seed(setup, longitude_seed, neighbor, escape, capture)
+            except ValueError:
+                return False
+            return True
+        self._build_seed(setup, longitude_seed, None, None, None)
+        return False
+
+    def _build_seed(
+        self,
+        setup: Setup,
+        longitude_seed: float,
+        neighbor: dict[str, Any] | None,
+        neighbor_escape: dict[str, Any] | None,
+        neighbor_capture: dict[str, Any] | None,
+    ) -> None:
         request = self.request
         transfer = self.transfer
         engine = setup.engine
@@ -298,21 +336,27 @@ class MultiPhaseTranscription:
         escape_end_elapsed = 0.0
         if setup.escape is not None:
             phase = setup.escape
-            phase.seed = averaged_spiral_seed(
-                mu=phase.mu,
-                elements=phase.fixed_elements,
-                mass=mass,
-                switch_p=phase.switch_p,
-                thrust_newtons=SPIRAL_SEED_THROTTLE * engine.thrust,
-                specific_impulse_seconds=exhaust,
-                backward=False,
-                maximum_duration=0.45 * duration,
-            )
+            escape_longitude = longitude_seed
+            if neighbor_escape is not None:
+                phase.seed = self._spiral_seed_from(phase, neighbor_escape, mass)
+                if neighbor.get("longitude_escape") is not None:
+                    escape_longitude = float(neighbor["longitude_escape"])
+            else:
+                phase.seed = averaged_spiral_seed(
+                    mu=phase.mu,
+                    elements=phase.fixed_elements,
+                    mass=mass,
+                    switch_p=phase.switch_p,
+                    thrust_newtons=SPIRAL_SEED_THROTTLE * engine.thrust,
+                    specific_impulse_seconds=exhaust,
+                    backward=False,
+                    maximum_duration=0.45 * duration,
+                )
             escape_end_elapsed = phase.seed.duration
             escape_mass = phase.seed.mass_at(phase.seed.duration)
             escape_elements = phase.seed.elements_at(phase.seed.duration)
             position, velocity = mee.mee_to_cartesian(
-                escape_elements, longitude_seed, phase.mu
+                escape_elements, escape_longitude, phase.mu
             )
             body_state = setup.splines.state_numeric(
                 transfer.departure_body.key, escape_end_elapsed
@@ -358,20 +402,26 @@ class MultiPhaseTranscription:
                 request.dry_mass_kg,
                 mass_after(capture_start_mass, capture_delta_v, exhaust),
             )
-            phase.seed = averaged_spiral_seed(
-                mu=phase.mu,
-                elements=phase.fixed_elements,
-                mass=final_mass,
-                switch_p=phase.switch_p,
-                thrust_newtons=SPIRAL_SEED_THROTTLE * engine.thrust,
-                specific_impulse_seconds=exhaust,
-                backward=True,
-                maximum_duration=0.45 * duration,
-            )
+            capture_longitude = longitude_seed
+            if neighbor_capture is not None:
+                phase.seed = self._spiral_seed_from(phase, neighbor_capture, mass)
+                if neighbor.get("longitude_capture") is not None:
+                    capture_longitude = float(neighbor["longitude_capture"])
+            else:
+                phase.seed = averaged_spiral_seed(
+                    mu=phase.mu,
+                    elements=phase.fixed_elements,
+                    mass=final_mass,
+                    switch_p=phase.switch_p,
+                    thrust_newtons=SPIRAL_SEED_THROTTLE * engine.thrust,
+                    specific_impulse_seconds=exhaust,
+                    backward=True,
+                    maximum_duration=0.45 * duration,
+                )
             capture_start_elapsed = duration - phase.seed.duration
             capture_elements = phase.seed.elements_at(0.0)
             position, velocity = mee.mee_to_cartesian(
-                capture_elements, longitude_seed, phase.mu
+                capture_elements, capture_longitude, phase.mu
             )
             body_state = setup.splines.state_numeric(
                 transfer.arrival_body.key, capture_start_elapsed
@@ -544,6 +594,7 @@ class MultiPhaseTranscription:
         guess_index: int,
         stage: str = MAXIMUM_MASS_STAGE,
         warm_values: list[np.ndarray] | None = None,
+        neighbor: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build and solve one NLP.
 
@@ -766,7 +817,7 @@ class MultiPhaseTranscription:
         count = setup.nbody_elements
         nodes = [new_variable(8) for _ in range(count + 1)]
         collocation = [[new_variable(8) for _ in range(degree)] for _ in range(count)]
-        thrust_controls = [new_variable(3) for _ in range(count)]
+        thrust_directions = [new_variable(3) for _ in range(count)]
         throttles = [new_variable() for _ in range(count)]
         commands = [new_variable() for _ in range(count)] if variable_engine else []
         sundman_scaled = new_variable()
@@ -824,11 +875,15 @@ class MultiPhaseTranscription:
             for point in range(1, degree + 1):
                 state = collocation[element][point - 1]
                 position, velocity, mass, elapsed = physical(state)
+                # Stage 1 scales thrust and mass flow alike (an engine of k
+                # times the thrust at the same specific impulse), so its
+                # solution maps exactly onto stage 2 by throttle <- k*throttle.
+                delivered = multiplier * throttles[element]
                 rates, time_scale = setup.dynamics(
                     position, velocity, mass, elapsed,
-                    multiplier * thrust * thrust_controls[element],
+                    delivered * thrust * thrust_directions[element],
                 )
-                mass_rate = -throttles[element] * thrust / (isp * STANDARD_GRAVITY_M_S2)
+                mass_rate = -delivered * thrust / (isp * STANDARD_GRAVITY_M_S2)
                 full_rates = ca.vertcat(rates[:6], mass_rate, 1)
                 derivative = sundman_length * time_scale * full_rates / scale_dm
                 polynomial_derivative = sum(
@@ -848,16 +903,20 @@ class MultiPhaseTranscription:
                        for node in range(degree + 1)), 0),
                 {"phase": "nbody", "kind": "continuity", "element": element, **nbody_rows},
             )
+            add_equality(
+                ca.dot(thrust_directions[element], thrust_directions[element]) - 1,
+                {"phase": "nbody", "kind": "thrust_direction_normalization",
+                 "element": element, "_names": ["direction"], "_units": [1],
+                 "_unit_labels": ["-"], "_groups": ["steering"]},
+            )
             inequalities.extend(
                 (
                     throttles[element],
                     1 - throttles[element],
-                    # The cone sigma^2 >= |u|^2 is not concave, so its
-                    # linearization does not bound u; the box does.
-                    thrust_controls[element] + 1,
-                    1 - thrust_controls[element],
-                    throttles[element] ** 2
-                    - ca.dot(thrust_controls[element], thrust_controls[element]),
+                    # Box bounds keep Newton steps in the direction bounded;
+                    # the normalization alone leaves tangent directions free.
+                    thrust_directions[element] + 1,
+                    1 - thrust_directions[element],
                 )
             )
             if commands:
@@ -976,20 +1035,53 @@ class MultiPhaseTranscription:
         for element in range(count):
             thrust_seed = required_thrust[element] / control_scale
             activity = float(np.linalg.norm(thrust_seed))
-            initial_values.append((thrust_controls[element], thrust_seed))
-            initial_values.append((throttles[element], min(1.0, activity + THROTTLE_SEED_MARGIN)))
+            if activity > SEED_DIRECTION_MINIMUM:
+                direction_seed = thrust_seed / activity
+            else:
+                # Ballistic seed arc: point along the seed velocity.
+                when = self._seed_time(setup, float(setup.nbody_mesh[element]))
+                direction_seed = unit_vector(cruise.state_at(when)[3:6])
+            initial_values.append((thrust_directions[element], direction_seed))
+            initial_values.append((throttles[element], min(1.0, activity)))
             if commands:
                 initial_values.append((commands[element], command_seed))
         if minimum_thrust_stage:
             initial_values.append((multiplier, seed_multiplier))
             inequalities.append(multiplier - THRUST_MULTIPLIER_FLOOR)
 
+        # Steering smoothness: a tiny penalty on the change of steering
+        # between neighbouring elements. Where the engine coasts the steering
+        # does not affect the dynamics, so without it those directions are
+        # flat in the Lagrangian and IPOPT drifts along them; the penalty pins
+        # them to their neighbours. Its weight keeps its effect on the final
+        # mass far below the reported precision (Section 9.7 of the
+        # formulation).
+        steering_sequences = [thrust_directions]
+        for info in (escape, capture):
+            if info is not None:
+                steering_sequences.append(info["weights"])
+        steering_penalty = sum(
+            (
+                ca.sumsqr(sequence[index + 1] - sequence[index])
+                for sequence in steering_sequences
+                for index in range(len(sequence) - 1)
+            ),
+            ca.MX(0),
+        )
+        objective = multiplier if minimum_thrust_stage else -final_mass_scaled
+
         opti.subject_to(ca.vertcat(*equalities) == 0)
         opti.subject_to(ca.vertcat(*inequalities) >= 0)
-        if minimum_thrust_stage:
-            opti.minimize(multiplier)
-        else:
-            opti.minimize(-final_mass_scaled)
+        opti.minimize(objective + STEERING_SMOOTHING_WEIGHT * steering_penalty)
+        if neighbor is not None:
+            initial_values.extend(
+                self._neighbor_initial_values(
+                    neighbor,
+                    {"escape": escape, "capture": capture},
+                    {"longitude_escape": longitude_escape,
+                     "longitude_capture": longitude_capture},
+                )
+            )
         for variable, value in initial_values:
             opti.set_initial(variable, value)
         if warm_values is not None:
@@ -999,6 +1091,7 @@ class MultiPhaseTranscription:
         initial_guess_diagnostics = {
             "method": (
                 "minimum_thrust_stage_solution" if warm_values is not None
+                else "neighboring_grid_solution" if neighbor is not None
                 else "edelbaum_spirals_with_tangential_tails_and_bridge_cruise"
             ),
             **self._defect_diagnostics(
@@ -1049,7 +1142,7 @@ class MultiPhaseTranscription:
             "nbody": {
                 "nodes": nodes,
                 "collocation": collocation,
-                "thrust_controls": thrust_controls,
+                "thrust_directions": thrust_directions,
                 "throttles": throttles,
                 "commands": commands,
                 "sundman_length": sundman_length,
@@ -1096,6 +1189,12 @@ class MultiPhaseTranscription:
         }
         if error is not None:
             attempt["error"] = error
+        try:
+            attempt["steering_smoothness_penalty"] = STEERING_SMOOTHING_WEIGHT * float(
+                np.asarray(value_of(steering_penalty), dtype=float).reshape(-1)[0]
+            )
+        except (RuntimeError, ValueError):
+            attempt["steering_smoothness_penalty"] = None
         if minimum_thrust_stage:
             attempt["stopped_at_feasible_thrust"] = bool(
                 stop_callback is not None and stop_callback.stopped
@@ -1121,7 +1220,9 @@ class MultiPhaseTranscription:
             if solution is None and not attempt["feasible"]:
                 return {"attempt": attempt, "candidate": None, "values": None}
         if minimum_thrust_stage:
-            scaled_ids = {id(item) for item in thrust_controls}
+            # Stage 2 uses k = 1: the stage-1 transfer is kept exactly by
+            # scaling the n-body throttles by k (thrust and mass flow).
+            scaled_ids = {id(item) for item in throttles}
             return {
                 "attempt": attempt,
                 "candidate": None,
@@ -1163,13 +1264,143 @@ class MultiPhaseTranscription:
                 "terminal_velocity_residual_km_s": candidate["terminal_velocity_residual_km_s"],
                 "minimum_mass_kg": candidate["minimum_mass_kg"],
                 "minimum_distance_margin_km": candidate["minimum_distance_margin_km"],
-                "maximum_throttle_slack": candidate["maximum_throttle_slack"],
+                "maximum_direction_norm_error": candidate["maximum_direction_norm_error"],
             }
         )
         candidate["feasible"] = feasible
         candidate["maximum_constraint_violation"] = maximum_violation
         candidate["attempt"] = attempt
         return {"attempt": attempt, "candidate": candidate, "values": None}
+
+    # ------------------------------------------------------ neighbour seeding
+    def _warm_start_data(
+        self,
+        variables: dict[str, Any],
+        vector: Callable[[Any], np.ndarray],
+        scalar: Callable[[Any], float],
+    ) -> dict[str, Any]:
+        """The spiral phases of this solution, to seed a neighbouring grid
+        point (same endpoint orbits, nearby epochs).
+
+        States are kept scaled; their scales depend only on the endpoint
+        orbits, which every point of a grid shares.
+        """
+        transfer = self.transfer
+
+        def spiral(info: dict[str, Any] | None) -> dict[str, Any] | None:
+            if info is None:
+                return None
+            return {
+                "elements": info["phase"].elements,
+                "length_unit_km": info["phase"].length_unit,
+                "duration_seconds": scalar(info["duration"]),
+                "nodes": [vector(item).tolist() for item in info["nodes"]],
+                "collocation": [[vector(item).tolist() for item in element]
+                                for element in info["collocation"]],
+                "weights": [vector(item).tolist() for item in info["weights"]],
+                "throttles": [scalar(item) for item in info["throttles"]],
+                "commands": [scalar(item) for item in info["commands"]],
+            }
+
+        return {
+            "transcription": TRANSCRIPTION,
+            "initial_mass_kg": self.request.initial_mass_kg,
+            "departure_body": transfer.departure_body.key,
+            "arrival_body": transfer.arrival_body.key,
+            "escape": spiral(variables["escape"]),
+            "capture": spiral(variables["capture"]),
+            "longitude_escape": (
+                scalar(variables["longitude_escape"])
+                if variables["longitude_escape"] is not None else None
+            ),
+            "longitude_capture": (
+                scalar(variables["longitude_capture"])
+                if variables["longitude_capture"] is not None else None
+            ),
+        }
+
+    def _neighbor_spiral(
+        self, phase: SpiralPhase | None, data: dict[str, Any], key: str
+    ) -> dict[str, Any] | None:
+        """The neighbour's spiral for ``phase`` if it fits this point."""
+        saved = data.get(key)
+        if phase is None or not isinstance(saved, dict):
+            return None
+        variable_engine = isinstance(self.transfer.propulsion, VariablePerformanceEngine)
+        try:
+            fits = (
+                data.get("transcription") == TRANSCRIPTION
+                and abs(float(data["initial_mass_kg"]) - self.request.initial_mass_kg) <= 1e-9
+                and data.get("departure_body") == self.transfer.departure_body.key
+                and data.get("arrival_body") == self.transfer.arrival_body.key
+                and int(saved["elements"]) == phase.elements
+                and abs(float(saved["length_unit_km"]) - phase.length_unit)
+                <= 1e-9 * phase.length_unit
+                and bool(saved["commands"]) == variable_engine
+                and 0.0 < float(saved["duration_seconds"])
+                and len(saved["nodes"]) == phase.elements + 1
+                and np.all(np.isfinite(np.asarray(saved["nodes"], dtype=float)))
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        return saved if fits else None
+
+    @staticmethod
+    def _spiral_seed_from(phase: SpiralPhase, saved: dict[str, Any], mass_unit: float) -> AveragedPhaseSeed:
+        nodes = np.asarray(saved["nodes"], dtype=float)
+        duration = float(saved["duration_seconds"])
+        times = np.linspace(0.0, duration, len(nodes))
+        scale = np.array([phase.length_unit, 1, 1, 1, 1])
+
+        def elements_at(when: float) -> np.ndarray:
+            return np.array([
+                np.interp(when, times, nodes[:, column]) for column in range(5)
+            ]) * scale
+
+        def mass_at(when: float) -> float:
+            return float(np.interp(when, times, nodes[:, 5]) * mass_unit)
+
+        return AveragedPhaseSeed(
+            duration=duration,
+            elements_at=elements_at,
+            mass_at=mass_at,
+            weights=np.asarray(saved["weights"][0], dtype=float),
+        )
+
+    def _neighbor_initial_values(
+        self, data: dict[str, Any], spirals: dict[str, Any], extras: dict[str, Any]
+    ) -> list[tuple[Any, Any]]:
+        """Initial values of the spiral phases copied from a neighbouring grid
+        point (``build_seed`` already used its spiral durations, end states
+        and boundary longitudes, so the n-body seed connects to them)."""
+        values: list[tuple[Any, Any]] = []
+
+        def phase_weights(info: dict[str, Any]) -> np.ndarray:
+            return np.asarray(info["phase"].seed.weights, dtype=float)
+
+        for key in ("escape", "capture"):
+            info = spirals[key]
+            saved = self._neighbor_spiral(info["phase"] if info else None, data, key)
+            if saved is None:
+                continue
+            values.append((info["duration_scaled"], 1.0))
+            for variable, value in zip(info["nodes"], saved["nodes"]):
+                values.append((variable, np.asarray(value, dtype=float)))
+            for element, saved_element in zip(info["collocation"], saved["collocation"]):
+                for variable, value in zip(element, saved_element):
+                    values.append((variable, np.asarray(value, dtype=float)))
+            for variable, value in zip(info["weights"], saved["weights"]):
+                weight = np.asarray(value, dtype=float)
+                norm = float(np.linalg.norm(weight))
+                values.append((variable, weight / norm if norm > 0 else phase_weights(info)))
+            for variable, value in zip(info["throttles"], saved["throttles"]):
+                values.append((variable, float(np.clip(value, 0.0, 1.0))))
+            for variable, value in zip(info["commands"], saved["commands"]):
+                values.append((variable, float(np.clip(value, 0.0, 1.0))))
+            longitude = extras.get(f"longitude_{key}")
+            if longitude is not None and data.get(f"longitude_{key}") is not None:
+                values.append((longitude, float(data[f"longitude_{key}"])))
+        return values
 
     # --------------------------------------------------------------- helpers
     def _target_state_expr(self, phase: Any, semimajor_axis: float) -> Any:
@@ -1295,7 +1526,7 @@ class MultiPhaseTranscription:
             if info is not None:
                 register([info["nodes"], info["collocation"], info["weights"],
                           info["throttles"], info["commands"], info["duration"]])
-        register([nbody["nodes"], nbody["collocation"], nbody["thrust_controls"],
+        register([nbody["nodes"], nbody["collocation"], nbody["thrust_directions"],
                   nbody["throttles"], nbody["commands"], nbody["sundman_length"],
                   variables["final_mass_scaled"]])
         for key in ("longitude_escape", "longitude_capture", "arrival_phase"):
@@ -1469,7 +1700,7 @@ class MultiPhaseTranscription:
         node_values = [vector(node) for node in nbody["nodes"]]
         collocation_values = [[vector(state) for state in element]
                               for element in nbody["collocation"]]
-        thrust_values = [vector(control) for control in nbody["thrust_controls"]]
+        direction_values = [vector(item) for item in nbody["thrust_directions"]]
         throttle_values = [scalar(throttle) for throttle in nbody["throttles"]]
         command_values = [float(np.clip(scalar(command), 0, 1)) for command in nbody["commands"]]
         scales = np.array([NBODY_LENGTH_UNIT_KM] * 3 + [NBODY_VELOCITY_UNIT_KM_S] * 3
@@ -1478,9 +1709,9 @@ class MultiPhaseTranscription:
         for element in range(count):
             command = command_values[element] if command_values else None
             performance = propulsion.operating_point(command)
-            activity = float(np.linalg.norm(thrust_values[element]))
+            activity = float(np.clip(throttle_values[element], 0.0, 1.0))
             direction = (
-                thrust_values[element] / activity if activity > 1e-12 else np.zeros(3)
+                unit_vector(direction_values[element]) if activity > 1e-12 else np.zeros(3)
             )
             element_nodes = [node_values[element], *collocation_values[element]]
             for fraction in (0.0, *PATH_FRACTIONS):
@@ -1584,7 +1815,7 @@ class MultiPhaseTranscription:
             final_performance = propulsion.operating_point(
                 command_values[-1] if command_values else None
             )
-            final_activity = float(np.linalg.norm(thrust_values[-1]))
+            final_activity = float(np.clip(throttle_values[-1], 0.0, 1.0))
         trajectory.append(
             {
                 "phase": "arrival",
@@ -1626,14 +1857,13 @@ class MultiPhaseTranscription:
         margins = [minimum_by_body[key] - limits[key] for key in minimum_by_body]
         margins.extend(spiral_margins)
         limiting_body = min(minimum_by_body, key=minimum_by_body.get)
-        maximum_throttle_slack = max(
-            (
-                throttle - float(np.linalg.norm(thrust))
-                for throttle, thrust in zip(throttle_values, thrust_values)
-            ),
+        maximum_direction_norm_error = max(
+            (abs(float(np.linalg.norm(direction)) - 1.0) for direction in direction_values),
             default=0.0,
         )
+        warm_start_data = self._warm_start_data(variables, vector, scalar)
         return {
+            "warm_start_data": warm_start_data,
             "final_mass_kg": final_mass,
             "minimum_mass_kg": minimum_mass,
             "minimum_distance_margin_km": float(min(margins)),
@@ -1652,7 +1882,7 @@ class MultiPhaseTranscription:
             },
             "terminal_position_residual_km": terminal_position_residual,
             "terminal_velocity_residual_km_s": terminal_velocity_residual,
-            "maximum_throttle_slack": maximum_throttle_slack,
+            "maximum_direction_norm_error": maximum_direction_norm_error,
             "arrival_true_anomaly_deg": degrees(arrival_true_anomaly) % 360,
             "arrival_phase_definition": phase_definition,
             "trajectory": trajectory,
@@ -1725,6 +1955,14 @@ class FeasibleThrustStop(ca.Callback):
         return [1 if self.stopped else 0]
 
 
+def unit_vector(vector: Any) -> np.ndarray:
+    values = np.asarray(vector, dtype=float).reshape(-1)
+    norm = float(np.linalg.norm(values))
+    if not np.isfinite(norm) or norm <= 0.0:
+        return np.array([1.0, 0.0, 0.0])
+    return values / norm
+
+
 def batch_values(
     value_of: Callable[[Any], Any], expressions: list[Any]
 ) -> list[np.ndarray]:
@@ -1747,22 +1985,30 @@ def solve_multiphase(
     request: Any,
     transfer: Any,
     screening_estimate: dict[str, Any],
+    warm_start: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Solve one transfer; ``warm_start`` may carry a neighbouring grid
+    point's ``warm_start_data``, tried before the cold seed of guess 0."""
     transcription = MultiPhaseTranscription(optimizer, request, transfer)
     setup = transcription.build_setup()
     attempts: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     reasons: list[str] = []
-    for guess_index in range(request.initial_guess_count):
-        transcription.build_seed(setup, guess_longitude(guess_index))
-        first = transcription.solve(setup, guess_index, MINIMUM_THRUST_STAGE)
+
+    def attempt_pair(guess_index: int, neighbor: dict[str, Any] | None) -> bool:
+        """Stage 1 then stage 2; True when a feasible candidate was found."""
+        first = transcription.solve(
+            setup, guess_index, MINIMUM_THRUST_STAGE, neighbor=neighbor
+        )
         attempts.append(first["attempt"])
         multiplier = first["attempt"].get("thrust_multiplier")
         if first["values"] is None:
             reasons.append(
-                "The minimum-thrust continuation stage did not reach a feasible point."
+                "The minimum-thrust stage stopped "
+                f"({first['attempt']['termination_status']}) without reaching a "
+                "feasible point; a feasible transfer is not ruled out."
             )
-            continue
+            return False
         if multiplier > THRUST_MULTIPLIER_FEASIBLE:
             if first["attempt"]["solver_converged"]:
                 reasons.append(
@@ -1776,8 +2022,8 @@ def solve_multiphase(
                     f"transfer needing {multiplier:.3g} times the available thrust; "
                     "a lower multiple was not ruled out."
                 )
-            continue
-        # Keep the stage-1 trajectory at k = 1: thrust k*u becomes u.
+            return False
+        # Keep the stage-1 trajectory at k = 1: throttle sigma becomes k*sigma.
         warm_values = [np.array(value, copy=True) for value in first["values"]]
         for position in first["thrust_scaled_positions"]:
             warm_values[position] = warm_values[position] * multiplier
@@ -1791,6 +2037,20 @@ def solve_multiphase(
         candidate = outcome["candidate"]
         if candidate is not None and candidate["feasible"]:
             candidates.append(candidate)
+            return True
+        return False
+
+    neighbor = warm_start.get("warm_start_data") if isinstance(warm_start, dict) else None
+    neighbor_solved = False
+    if isinstance(neighbor, dict) and transcription.build_seed(
+        setup, guess_longitude(0), neighbor=neighbor
+    ):
+        neighbor_solved = attempt_pair(0, neighbor)
+    for guess_index in range(request.initial_guess_count):
+        if guess_index == 0 and neighbor_solved:
+            continue
+        transcription.build_seed(setup, guess_longitude(guess_index))
+        attempt_pair(guess_index, None)
 
     best = max(candidates, key=lambda item: item["final_mass_kg"]) if candidates else None
     if best is not None:
@@ -1848,7 +2108,7 @@ def solve_multiphase(
             "mesh_elements": request.mesh_elements,
             "phases": phase_summary,
             "initial_guess_method": solver_attempt.get("initial_guess_method", "unknown"),
-            "engine_control_model": "thrust_vector_with_throttle_slack",
+            "engine_control_model": "throttle_times_unit_direction",
             "spiral_steering_model": "orbit_averaged_locally_optimal_weights",
             "path_constraint_samples_per_element": COLLOCATION_DEGREE + 1,
             "scaling": solver_attempt["scaling"],
@@ -1910,6 +2170,7 @@ def solve_multiphase(
         "minimum_distance": best["minimum_distance"] if best else None,
         "control_history": best["control_history"] if best else None,
         "phases": best["phases"] if best else None,
+        "warm_start_data": best["warm_start_data"] if best else None,
         "propulsion": {
             "kind": transfer.propulsion.kind,
             "standard_gravity_m_s2": STANDARD_GRAVITY_M_S2,

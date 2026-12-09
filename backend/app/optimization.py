@@ -73,7 +73,9 @@ class TransferOptimizer:
         if not screening.passed:
             return self._screened_result(request, transfer, screening)
         if transfer.departure_body.key != transfer.arrival_body.key:
-            return solve_multiphase(self, request, transfer, screening.estimate)
+            return solve_multiphase(
+                self, request, transfer, screening.estimate, warm_start=warm_start
+            )
         attempts: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
 
@@ -326,8 +328,9 @@ class TransferOptimizer:
         if not screening.passed:
             return self._screened_result(request, transfer, screening)
         if transfer.departure_body.key != transfer.arrival_body.key:
-            # The multi-phase transcription sizes its own meshes from the seed.
-            return self.optimize(request)
+            # The multi-phase transcription sizes its own meshes from the seed;
+            # a neighbouring point's solution seeds its first attempt.
+            return self.optimize(request, warm_start=warm_start)
         continuation: list[dict[str, Any]] = []
         seed = warm_start
         for mesh_elements in range(4, request.mesh_elements, 4):
